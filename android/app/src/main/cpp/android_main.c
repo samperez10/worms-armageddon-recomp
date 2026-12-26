@@ -52,6 +52,7 @@ typedef struct {
     bool aspect_fill;
     bool linear_filter;
     bool muted;
+    bool hide_cursor;
     int32_t pending_res_w;
     int32_t pending_res_h;
 
@@ -86,6 +87,8 @@ typedef struct {
     bool on_main_menu;
     bool wp_open;
     bool esc_menu_open;
+    uint32_t esc_state;
+    int32_t esc_x, esc_y, esc_w, esc_h;
     bool can_switch_worm;
     int32_t wp_slide_t;
     int32_t wp_src_x, wp_src_y, wp_src_w, wp_src_h;
@@ -261,7 +264,9 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     bool on_mm = detect_main_menu_logo(p, in_match_now, &lx, &ly, &lw, &lh);
     WAWeaponPanelInfo wpi;
     bool wp_open_now = in_match_now && wa_ui_get_weapon_panel_info(p, &wpi);
-    bool esc_open_now = in_match_now && wa_ui_is_esc_menu_open(p);
+    int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+    uint32_t estate = 0;
+    bool esc_open_now = in_match_now && wa_ui_get_esc_menu_rect(p, &ex, &ey, &ew, &eh, &estate);
     bool can_switch_now = in_match_now && wa_ui_can_switch_worm(p);
 
     // Zero-copy pointer swap with render thread + condvar wake
@@ -281,6 +286,8 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     s->on_main_menu = on_mm;
     s->wp_open = wp_open_now;
     s->esc_menu_open = esc_open_now;
+    s->esc_state = esc_open_now ? estate : 0u;
+    s->esc_x = ex; s->esc_y = ey; s->esc_w = ew; s->esc_h = eh;
     s->can_switch_worm = can_switch_now;
     if (wp_open_now) {
         s->wp_slide_t = wpi.slide_t;
@@ -315,6 +322,7 @@ static void on_game_idle(WAProcess* p) {
     WAAndroidSession* s = (WAAndroidSession*)p->host_userdata;
     if (!s) return;
     p->audio_muted = s->muted;
+    p->hide_cursor = s->hide_cursor;
     p->audio_paused = s->paused;
     uint32_t handled = drain_events(s);
     if (s->quit_requested) {
@@ -380,6 +388,7 @@ static void* game_thread_fn(void* arg) {
         wa_set_resolution(&s->proc, (uint32_t)s->pending_res_w, (uint32_t)s->pending_res_h);
     }
     s->proc.audio_muted = s->muted;
+    s->proc.hide_cursor = s->hide_cursor;
     s->proc.host_userdata = s;
     s->proc.on_present = on_game_present;
     s->proc.on_idle = on_game_idle;
@@ -802,7 +811,7 @@ JNIEXPORT jlong JNICALL
 Java_com_wormsarmageddon_recomp_MainActivity_nativeStartGame(
     JNIEnv* env, jobject thiz, jobject jAssetMgr, jstring jSaveDir,
     jobject jSurface, jint surfW, jint surfH,
-    jint resW, jint resH, jboolean aspectFill, jboolean linearFilter, jboolean muted) {
+    jint resW, jint resH, jboolean aspectFill, jboolean linearFilter, jboolean muted, jboolean hideCursor) {
     (void)thiz;
     pthread_mutex_lock(&g_sess_lock);
     if (g_sess && g_sess->quit_requested) {
@@ -814,6 +823,8 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeStartGame(
         s->aspect_fill = aspectFill != JNI_FALSE;
         s->linear_filter = linearFilter != JNI_FALSE;
         s->muted = muted != JNI_FALSE;
+        s->hide_cursor = hideCursor != JNI_FALSE;
+        s->proc.hide_cursor = s->hide_cursor;
         s->paused = false;
         pthread_mutex_lock(&s->surf_lock);
         if (s->pending_win) ANativeWindow_release(s->pending_win);
@@ -843,6 +854,7 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeStartGame(
     s->aspect_fill = aspectFill != JNI_FALSE;
     s->linear_filter = linearFilter != JNI_FALSE;
     s->muted = muted != JNI_FALSE;
+    s->hide_cursor = hideCursor != JNI_FALSE;
     s->surf_w = surfW;
     s->surf_h = surfH;
     s->vp_w = surfW;
@@ -921,14 +933,17 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSetPaused(
 
 JNIEXPORT void JNICALL
 Java_com_wormsarmageddon_recomp_MainActivity_nativeSetDisplayOptions(
-    JNIEnv* env, jobject thiz, jlong sid, jboolean aspectFill, jboolean linearFilter, jboolean muted) {
+    JNIEnv* env, jobject thiz, jlong sid, jboolean aspectFill, jboolean linearFilter,
+    jboolean muted, jboolean hideCursor) {
     (void)env; (void)thiz;
     WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
     if (!s) return;
     s->aspect_fill = (aspectFill != JNI_FALSE);
     s->linear_filter = (linearFilter != JNI_FALSE);
     s->muted = (muted != JNI_FALSE);
+    s->hide_cursor = (hideCursor != JNI_FALSE);
     s->proc.audio_muted = s->muted;
+    s->proc.hide_cursor = s->hide_cursor;
     signal_render(s, true);
 }
 
@@ -1059,6 +1074,41 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeQuitMatchToMenu(
     if (!s) return;
     WAInputEvent ev = { .kind = EV_QUIT_MATCH };
     push_event(s, ev);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeGetEscMenuRect(
+    JNIEnv* env, jobject thiz, jlong sid, jfloatArray outRect) {
+    (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s || !outRect) return JNI_FALSE;
+
+    pthread_mutex_lock(&s->surf_lock);
+    int32_t vx = s->vp_x, vy = s->vp_y, vw = s->vp_w, vh = s->vp_h;
+    int32_t sh = s->surf_h;
+    pthread_mutex_unlock(&s->surf_lock);
+
+    pthread_mutex_lock(&s->fb_lock);
+    bool open = s->esc_menu_open;
+    uint32_t estate = s->esc_state;
+    uint32_t fw = s->fb_w ? s->fb_w : 640u;
+    uint32_t fh = s->fb_h ? s->fb_h : 480u;
+    int32_t ex = s->esc_x, ey = s->esc_y, ew = s->esc_w, eh = s->esc_h;
+    pthread_mutex_unlock(&s->fb_lock);
+
+    if (!open || vw <= 0 || vh <= 0 || ew <= 0 || eh <= 0) return JNI_FALSE;
+    float top_y = (float)(sh - (vy + vh));
+    float sx = (float)vw / (float)fw;
+    float sy = (float)vh / (float)fh;
+    jfloat rect[5] = {
+        (float)vx + (float)ex * sx,
+        top_y + (float)ey * sy,
+        (float)vx + (float)(ex + ew) * sx,
+        top_y + (float)(ey + eh) * sy,
+        (float)estate
+    };
+    (*env)->SetFloatArrayRegion(env, outRect, 0, 5, rect);
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL

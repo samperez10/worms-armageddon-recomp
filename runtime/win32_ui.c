@@ -655,6 +655,57 @@ bool wa_ui_is_esc_menu_open(WAProcess* p) {
     return esc_state == 1u || esc_state == 2u;
 }
 
+bool wa_ui_get_esc_menu_rect(WAProcess* p, int32_t* out_x, int32_t* out_y,
+                             int32_t* out_w, int32_t* out_h, uint32_t* out_state) {
+    uint32_t game_env = 0;
+    uint32_t session = wa_get_in_match_session(p, NULL, &game_env);
+    if (!session || !game_env) return false;
+    uint8_t* mem = p->cpu.mem;
+    uint32_t esc_state = mem_rd32(mem, session + 0x434u);
+    if (esc_state != 1u && esc_state != 2u) return false;
+
+    int32_t fw = (int32_t)mem_rd32(mem, game_env + 0x77acu);
+    int32_t fh = (int32_t)mem_rd32(mem, game_env + 0x77b4u);
+    if (fw < 320 || fw > 4096) fw = (int32_t)(p->fb_width ? p->fb_width : 640u);
+    if (fh < 240 || fh > 4096) fh = (int32_t)(p->fb_height ? p->fb_height : 480u);
+
+    int32_t w30 = (int32_t)mem_rd32(mem, session + 0x440u);
+    int32_t h30 = (int32_t)mem_rd32(mem, session + 0x444u);
+    int32_t w38 = (int32_t)mem_rd32(mem, session + 0x448u);
+    int32_t h38 = (int32_t)mem_rd32(mem, session + 0x44cu);
+    int32_t slide1 = (int32_t)mem_rd32(mem, session + 0x424u);
+    int32_t slide2 = (int32_t)mem_rd32(mem, session + 0x42cu);
+    if (slide1 < 0) slide1 = 0;
+    if (slide1 > 0x10000) slide1 = 0x10000;
+    if (slide2 < 0) slide2 = 0;
+    if (slide2 > 0x10000) slide2 = 0x10000;
+
+    // Exact screen-space coordinates matching sub_535000 / sub_535046:
+    // dlg 0x30 slides in from the LEFT edge at x = 8px, y_center = -64px;
+    // dlg 0x38 ("Are You Sure?") centers horizontally under dlg 0x30.
+    int32_t slide_dx = (int32_t)(((int64_t)(w30 + 8) * (0x10000 - slide1)) >> 16);
+    int32_t ox1 = 8 - slide_dx;
+    int32_t oy1 = (fh - h30) / 2 - 64;
+    if (esc_state == 1u) {
+        if (w30 <= 0 || h30 <= 0) return false;
+        if (out_x) *out_x = ox1;
+        if (out_y) *out_y = oy1;
+        if (out_w) *out_w = w30;
+        if (out_h) *out_h = h30;
+    } else {
+        if (w38 <= 0 || h38 <= 0) return false;
+        int32_t ox2 = ox1 + (w30 - w38) / 2;
+        int32_t slide_dy = (int32_t)(((int64_t)(h38 + 8) * slide2) >> 16);
+        int32_t oy2 = (fh + h30) / 2 - h38 - 64 + slide_dy;
+        if (out_x) *out_x = ox2;
+        if (out_y) *out_y = oy2;
+        if (out_w) *out_w = w38;
+        if (out_h) *out_h = h38;
+    }
+    if (out_state) *out_state = esc_state;
+    return true;
+}
+
 bool wa_ui_can_switch_worm(WAProcess* p) {
     uint32_t game_env = 0;
     uint32_t session = wa_get_in_match_session(p, NULL, &game_env);
@@ -726,20 +777,12 @@ void wa_ui_sync_in_match_cursor(WAProcess* p, int32_t gx, int32_t gy) {
         }
     }
 
-    // Exact 1-tap cursor mapping for WA's native in-match Esc Pause/Surrender menu ([session+0x434])
-    uint32_t esc_state = mem_rd32(mem, session + 0x434u);
-    if (esc_state == 1u || esc_state == 2u) {
-        int32_t fw = (int32_t)mem_rd32(mem, game_env + 0x77acu);
-        int32_t fh = (int32_t)mem_rd32(mem, game_env + 0x77b4u);
-        if (fw < 320 || fw > 4096) fw = (int32_t)(p->fb_width ? p->fb_width : 640u);
-        if (fh < 240 || fh > 4096) fh = (int32_t)(p->fb_height ? p->fb_height : 480u);
-        int32_t w30 = (int32_t)mem_rd32(mem, session + 0x440u);
-        int32_t h30 = (int32_t)mem_rd32(mem, session + 0x444u);
-        int32_t w38 = (int32_t)mem_rd32(mem, session + 0x448u);
+    // Exact 1-tap & drag cursor mapping for WA's native in-match Esc Pause/Surrender menu ([session+0x434])
+    int32_t ox = 0, oy = 0, ew = 0, eh = 0;
+    uint32_t esc_state = 0;
+    if (wa_ui_get_esc_menu_rect(p, &ox, &oy, &ew, &eh, &esc_state)) {
         uint32_t dlg = mem_rd32(mem, session + (esc_state == 1u ? 0x30u : 0x38u));
         if (wa_guest_ptr_ok(dlg, 0x30u)) {
-            int32_t ox = (esc_state == 1u) ? ((fw - w30) / 2) : ((fw - w38) / 2);
-            int32_t oy = (esc_state == 1u) ? ((fh - h30) / 2 - 64) : ((fh + h30) / 2 - 56);
             int32_t min_x = (int32_t)mem_rd32(mem, dlg + 0x1cu);
             int32_t min_y = (int32_t)mem_rd32(mem, dlg + 0x20u);
             int32_t max_x = (int32_t)mem_rd32(mem, dlg + 0x24u);

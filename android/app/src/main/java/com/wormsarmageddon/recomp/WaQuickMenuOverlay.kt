@@ -43,6 +43,7 @@ class WaQuickMenuOverlay(
         fun onToggleAspectFill(aspectFill: Boolean)
         fun onToggleMuted(muted: Boolean)
         fun onToggleTouchControls(enabled: Boolean)
+        fun onToggleHideCursor(hidden: Boolean)
         fun onPauseMatch()
         fun onFocusWorm()
         fun onSwitchWorm()
@@ -58,6 +59,7 @@ class WaQuickMenuOverlay(
         val aspectFill: Boolean = false,
         val muted: Boolean = false,
         val touchControls: Boolean = true,
+        val hideCursor: Boolean = true,
         val fuseSeconds: Int = 3,
         val wifiIp: String? = null
     )
@@ -99,6 +101,7 @@ class WaQuickMenuOverlay(
     private val rowDisplayMode: ToggleRow
     private val rowMuteAudio: ToggleRow
     private val rowTouchControls: ToggleRow
+    private val rowHideCursor: ToggleRow
     private val wifiIpRow: LinearLayout
     private val wifiIpValue: TextView
     private val wifiCopyBadge: TextView
@@ -231,6 +234,13 @@ class WaQuickMenuOverlay(
             val next = !state.touchControls
             state = state.copy(touchControls = next)
             callbacks.onToggleTouchControls(next)
+            renderState()
+        }.also { list.addView(it.view, rowLp()) }
+
+        rowHideCursor = ToggleRow("Hide cursor") {
+            val next = !state.hideCursor
+            state = state.copy(hideCursor = next)
+            callbacks.onToggleHideCursor(next)
             renderState()
         }.also { list.addView(it.view, rowLp()) }
 
@@ -526,6 +536,7 @@ class WaQuickMenuOverlay(
         rowDisplayMode.setChecked(state.aspectFill)
         rowMuteAudio.setChecked(state.muted)
         rowTouchControls.setChecked(state.touchControls)
+        rowHideCursor.setChecked(state.hideCursor)
 
         val ip = state.wifiIp
         if (!ip.isNullOrBlank()) {

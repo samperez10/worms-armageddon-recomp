@@ -260,8 +260,11 @@ static void wa_coroutine_yield(WAProcess* p, uint32_t this_va) {
     }
 }
 
+static inline bool wa_hook_ptr_ok(uint32_t va, uint32_t size) {
+    return va >= 0x00010000u && size <= WA_ARENA_SIZE && va <= WA_ARENA_SIZE - size;
+}
+
 bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) {
-    (void)orig;
     WAProcess* p = (WAProcess*)ctx;
     if (va == 0x00564760u) {
         wa_coroutine_step(p, wa_arg(ctx, 0));
@@ -269,6 +272,70 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
     }
     if (va == 0x00564730u) {
         wa_coroutine_yield(p, wa_arg(ctx, 0));
+        return true;
+    }
+    // Hide desktop red pointer arrow in Weapon Panel (z=0xa000, sprite 0x20..0x25)
+    // while keeping battlefield targeting crosshairs (Airstrike/Teleport/Homing) visible.
+    if (va == 0x00541fe0u) {
+        if (p->hide_cursor) {
+            uint32_t z = wa_arg(ctx, 3);
+            uint32_t sid = wa_arg(ctx, 2) & 0x00ffffffu;
+            if (z == 0x0000a000u && sid >= 0x20u && sid <= 0x25u) {
+                wa_ret(ctx, 4, 0u);
+                return true;
+            }
+        }
+        return false;
+    }
+    // Hide desktop red pointer arrow in Esc Pause Menu & Confirm Popup while preserving
+    // box rendering, Volume slider, and button hover highlights.
+    if (va == 0x00535046u) {
+        if (p->hide_cursor && wa_hook_ptr_ok(ctx->esi, 0x450u)) {
+            uint32_t session = ctx->esi;
+            uint32_t saved_state = mem_rd32(ctx->mem, session + 0x434u);
+            if (saved_state == 1u || saved_state == 2u) {
+                mem_wr32(ctx->mem, session + 0x434u, 0u);
+                orig(ctx);
+                mem_wr32(ctx->mem, session + 0x434u, saved_state);
+                return true;
+            }
+        }
+        return false;
+    }
+    // Replace broken Windows "Minimize Game" (button ID 3) in Esc Pause Menu with "Resume Game"
+    if (va == 0x005408f0u) {
+        uint32_t btn_id = wa_arg(ctx, 0);
+        uint32_t slider_ptr = wa_arg(ctx, 4);
+        if (btn_id == 3u && slider_ptr == 0u) {
+            if (!p->resume_str_va) {
+                uint32_t va_str = wa_heap_alloc(p, 32u, true);
+                if (va_str) {
+                    memcpy(ctx->mem + va_str, "Resume Game", 12u);
+                    p->resume_str_va = va_str;
+                }
+            }
+            if (p->resume_str_va) {
+                mem_wr32(ctx->mem, ctx->esp + 8u, p->resume_str_va);
+            }
+        }
+        return false;
+    }
+    // Turn Esc Pause Menu button ID 3 click from Win32 minimize into clean Resume Game
+    if (va == 0x00535b10u) {
+        uint32_t session = ctx->edi;
+        uint32_t app_ptr = mem_rd32(ctx->mem, 0x007a0884u);
+        uint32_t prev_min = wa_hook_ptr_ok(app_ptr, 0x70u) ? mem_rd32(ctx->mem, app_ptr + 0x68u) : 0u;
+        orig(ctx);
+        app_ptr = mem_rd32(ctx->mem, 0x007a0884u);
+        if (wa_hook_ptr_ok(app_ptr, 0x70u)) {
+            uint32_t cur_min = mem_rd32(ctx->mem, app_ptr + 0x68u);
+            if (cur_min != prev_min && cur_min != 0u) {
+                mem_wr32(ctx->mem, app_ptr + 0x68u, 0u);
+                if (wa_hook_ptr_ok(session, 0x450u)) {
+                    mem_wr32(ctx->mem, session + 0x434u, 0u);
+                }
+            }
+        }
         return true;
     }
     return false;

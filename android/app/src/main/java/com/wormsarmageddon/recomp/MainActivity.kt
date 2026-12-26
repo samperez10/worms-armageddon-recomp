@@ -64,6 +64,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_ASPECT_FILL = "aspect_fill"
         private const val KEY_MUTED = "muted"
         private const val KEY_HUD_ENABLED = "hud_enabled"
+        private const val KEY_HIDE_CURSOR = "hide_cursor"
 
         private const val BTN_LEFT = 0
         private const val BTN_RIGHT = 1
@@ -87,13 +88,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         resH: Int,
         aspectFill: Boolean,
         linearFilter: Boolean,
-        muted: Boolean
+        muted: Boolean,
+        hideCursor: Boolean
     ): Long
     private external fun nativeSurfaceCreated(sid: Long, surface: Surface, w: Int, h: Int)
     private external fun nativeSurfaceChanged(sid: Long, w: Int, h: Int)
     private external fun nativeSurfaceDestroyed(sid: Long)
     private external fun nativeSetPaused(sid: Long, paused: Boolean)
-    private external fun nativeSetDisplayOptions(sid: Long, aspectFill: Boolean, linearFilter: Boolean, muted: Boolean)
+    private external fun nativeSetDisplayOptions(
+        sid: Long,
+        aspectFill: Boolean,
+        linearFilter: Boolean,
+        muted: Boolean,
+        hideCursor: Boolean
+    )
     private external fun nativeSetResolution(sid: Long, w: Int, h: Int)
     private external fun nativeGetFramebufferSize(sid: Long): Int
     private external fun nativeMapTouch(sid: Long, sx: Float, sy: Float): Int
@@ -106,6 +114,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeGetLogoRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeGetViewportRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeGetWeaponPanelRect(sid: Long, outRect: FloatArray): Boolean
+    private external fun nativeGetEscMenuRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeIsPointInEditField(sid: Long, gx: Int, gy: Int): Boolean
     private external fun nativeGetLastError(sid: Long): String?
     private external fun nativeRequestQuit(sid: Long)
@@ -130,6 +139,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private val logoRectBuf = FloatArray(4)
     private val vpRectBuf = FloatArray(4)
     private val wpRectBuf = FloatArray(8)
+    private val escRectBuf = FloatArray(5)
+    private var escDragging = false
+    private var escDragState = 0
     private var backCallback: OnBackInvokedCallback? = null
     private var exitDialog: AlertDialog? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -166,6 +178,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var aspectFill = false
     private var muted = false
     private var hudEnabled = true
+    private var hideCursor = true
     private var currentFuse = 3
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
@@ -357,6 +370,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     updateMatchControlsVisibility()
                     savePrefs()
                 }
+                override fun onToggleHideCursor(hidden: Boolean) {
+                    hideCursor = hidden
+                    savePrefs()
+                    pushDisplayOpts()
+                }
                 override fun onPauseMatch() {
                     tapKey(TouchHudView.VK_ESCAPE)
                 }
@@ -509,6 +527,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 aspectFill = aspectFill,
                 muted = muted,
                 touchControls = hudEnabled,
+                hideCursor = hideCursor,
                 fuseSeconds = currentFuse,
                 wifiIp = getLocalWifiIp()
             )
@@ -738,33 +757,61 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
 
             if (escMenuOpen) {
-                // Direct 1-tap selection on WA's native in-match Esc Pause / Surrender menu
+                // Direct 1-tap buttons + live Volume slider dragging on WA's native Esc Pause / Confirm menu
                 when (action) {
                     MotionEvent.ACTION_DOWN -> {
                         activePointerId = event.getPointerId(0)
-                        val (gx, gy) = mapPoint(event.x, event.y)
-                        nativeSendMouseMove(sessionId, gx, gy)
+                        val hasRect = nativeGetEscMenuRect(sessionId, escRectBuf)
+                        val pad = 10f * density
+                        val inside = hasRect &&
+                            event.x >= escRectBuf[0] - pad && event.x <= escRectBuf[2] + pad &&
+                            event.y >= escRectBuf[1] - pad && event.y <= escRectBuf[3] + pad
+                        if (inside) {
+                            escDragging = true
+                            escDragState = escRectBuf[4].roundToInt()
+                            val (gx, gy) = mapPoint(event.x, event.y)
+                            surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            nativeSendMouseMove(sessionId, gx, gy)
+                            nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
+                        } else {
+                            escDragging = false
+                            escDragState = 0
+                        }
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val idx = event.findPointerIndex(activePointerId)
-                        if (idx >= 0) {
-                            val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
-                            nativeSendMouseMove(sessionId, gx, gy)
+                        if (idx >= 0 && escDragging) {
+                            // If a button click switched escState (e.g., Pause -> Are You Sure?),
+                            // release drag so the user must lift and tap YES/NO deliberately.
+                            val nowState = if (nativeGetEscMenuRect(sessionId, escRectBuf)) {
+                                escRectBuf[4].roundToInt()
+                            } else 0
+                            if (nowState == escDragState && nowState != 0) {
+                                val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
+                                nativeSendMouseMove(sessionId, gx, gy)
+                            } else {
+                                val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
+                                nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                                escDragging = false
+                                escDragState = 0
+                            }
                         }
                         return true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         val idx = event.findPointerIndex(activePointerId)
-                        if (idx >= 0 && action == MotionEvent.ACTION_UP) {
-                            val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
-                            surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                            nativeSendMouseMove(sessionId, gx, gy)
-                            nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
-                            uiHandler.postDelayed({
-                                if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
-                            }, 45L)
+                        if (escDragging) {
+                            val sx = if (idx >= 0) event.getX(idx) else event.x
+                            val sy = if (idx >= 0) event.getY(idx) else event.y
+                            val (gx, gy) = mapPoint(sx, sy)
+                            nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                        } else if (action == MotionEvent.ACTION_UP) {
+                            // Tapping empty space outside the Esc panel cleanly resumes / goes back
+                            tapKey(TouchHudView.VK_ESCAPE)
                         }
+                        escDragging = false
+                        escDragState = 0
                         activePointerId = MotionEvent.INVALID_POINTER_ID
                         return true
                     }
@@ -1064,7 +1111,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun pushDisplayOpts() {
-        if (sessionId != 0L) nativeSetDisplayOptions(sessionId, aspectFill, false, muted)
+        if (sessionId != 0L) nativeSetDisplayOptions(sessionId, aspectFill, false, muted, hideCursor)
     }
 
     private fun showSoftKeyboard() {
@@ -1091,6 +1138,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         aspectFill = p.getBoolean(KEY_ASPECT_FILL, false)
         muted = p.getBoolean(KEY_MUTED, false)
         hudEnabled = p.getBoolean(KEY_HUD_ENABLED, true)
+        hideCursor = p.getBoolean(KEY_HIDE_CURSOR, true)
     }
 
     private fun savePrefs() {
@@ -1100,6 +1148,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             .putBoolean(KEY_ASPECT_FILL, aspectFill)
             .putBoolean(KEY_MUTED, muted)
             .putBoolean(KEY_HUD_ENABLED, hudEnabled)
+            .putBoolean(KEY_HIDE_CURSOR, hideCursor)
             .apply()
     }
 
@@ -1148,7 +1197,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (!gameStarted) {
             sessionId = nativeStartGame(
                 assets, saveDir.absolutePath, holder.surface, w, h,
-                resW, resH, aspectFill, false, muted
+                resW, resH, aspectFill, false, muted, hideCursor
             )
             gameStarted = sessionId != 0L
             if (gameStarted) startPolling()

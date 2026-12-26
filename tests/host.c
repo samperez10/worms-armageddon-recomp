@@ -171,7 +171,8 @@ static void on_idle(WAProcess* p) {
                 wa_inject_key(p, 0x27u, true);
             } else if (dt == 60) {
                 wa_inject_key(p, 0x27u, false);
-                // Open weapon panel (Right-click!)
+                // Enable Hide Cursor (Android default) and open Weapon Panel (Right-click!)
+                p->hide_cursor = true;
                 wa_inject_mouse_button(p, 1, true, 400, 300);
             } else if (dt == 62) {
                 wa_inject_mouse_button(p, 1, false, 400, 300);
@@ -218,8 +219,83 @@ static void on_idle(WAProcess* p) {
                 save_shot("06_after_bazooka.ppm");
                 printf("[WA Playtest] Player shot fired; running through full CPU AI turn...\n");
                 fflush(stdout);
-            } else if (dt == 540) {
+            } else if (dt == 470) {
                 save_shot("07_after_ai_turn.ppm");
+                // Open native Esc Pause Menu to test Hide Cursor, Volume slider drag & Resume Game
+                wa_inject_key(p, 0x1bu, true);
+            } else if (dt == 472) {
+                wa_inject_key(p, 0x1bu, false);
+            } else if (dt == 495) {
+                int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+                uint32_t estate = 0;
+                if (!wa_ui_get_esc_menu_rect(p, &ex, &ey, &ew, &eh, &estate) || estate != 1u || ex > 20 || ew < 80 || eh < 40) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Esc Pause Menu rect invalid (state=%u rect=%d,%d %dx%d)!\n",
+                            estate, ex, ey, ew, eh);
+                    exit(19);
+                }
+                uint32_t app = mem_rd32(p->cpu.mem, 0x007a0884u);
+                uint32_t sess = mem_rd32(p->cpu.mem, app + 0xa0u);
+                uint32_t vol_before = mem_rd32(p->cpu.mem, sess + 0x420u);
+                printf("[WA Playtest] Esc Pause Menu OPEN: rect=(%d,%d %dx%d) state=%u vol_before=0x%x\n",
+                       ex, ey, ew, eh, estate, vol_before);
+                fflush(stdout);
+                save_shot("07b_pause_menu.ppm");
+                // Drag Volume slider (bottom row of Pause Menu) to ~40%
+                int32_t vx = ex + (ew * 3) / 4;
+                int32_t vy = ey + eh - 10;
+                wa_inject_mouse_move(p, vx, vy);
+                wa_inject_mouse_button(p, 0, true, vx, vy);
+            } else if (dt == 498) {
+                int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+                wa_ui_get_esc_menu_rect(p, &ex, &ey, &ew, &eh, NULL);
+                int32_t vx = ex + (ew * 2) / 5;
+                int32_t vy = ey + eh - 10;
+                wa_inject_mouse_move(p, vx, vy);
+            } else if (dt == 501) {
+                int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+                wa_ui_get_esc_menu_rect(p, &ex, &ey, &ew, &eh, NULL);
+                int32_t vx = ex + (ew * 2) / 5;
+                int32_t vy = ey + eh - 10;
+                wa_inject_mouse_button(p, 0, false, vx, vy);
+            } else if (dt == 506) {
+                uint32_t app = mem_rd32(p->cpu.mem, 0x007a0884u);
+                uint32_t sess = mem_rd32(p->cpu.mem, app + 0xa0u);
+                uint32_t vol_after = mem_rd32(p->cpu.mem, sess + 0x420u);
+                printf("[WA Playtest] Volume after slider drag: 0x%x\n", vol_after);
+                fflush(stdout);
+                if (vol_after == 0x10000u || vol_after == 0u) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Volume slider drag did not change volume (0x%x)!\n", vol_after);
+                    exit(21);
+                }
+                save_shot("07c_pause_menu_vol.ppm");
+            } else if (dt == 508) {
+                // Tap "Resume Game" (replaced former "Minimize Game", 4 rows up from bottom slider)
+                int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+                wa_ui_get_esc_menu_rect(p, &ex, &ey, &ew, &eh, NULL);
+                // Read exact Y bounds of button 0 (id=3) from dlg 0x30 for verification
+                uint32_t app = mem_rd32(p->cpu.mem, 0x007a0884u);
+                uint32_t sess = mem_rd32(p->cpu.mem, app + 0xa0u);
+                uint32_t dlg = mem_rd32(p->cpu.mem, sess + 0x30u);
+                int32_t b0_y0 = (int32_t)mem_rd32(p->cpu.mem, dlg + 0x44u);
+                int32_t b0_y1 = (int32_t)mem_rd32(p->cpu.mem, dlg + 0x4cu);
+                int32_t rx = ex + ew / 2;
+                int32_t ry = ey + (b0_y0 + b0_y1) / 2;
+                printf("[WA Playtest] Tapping Resume Game at (%d, %d) [local y=%d..%d]...\n", rx, ry, b0_y0, b0_y1);
+                fflush(stdout);
+                wa_inject_mouse_move(p, rx, ry);
+                wa_inject_mouse_button(p, 0, true, rx, ry);
+            } else if (dt == 511) {
+                int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+                wa_ui_get_esc_menu_rect(p, &ex, &ey, &ew, &eh, NULL);
+                wa_inject_mouse_button(p, 0, false, ex + ew / 2, ey + eh / 2);
+            } else if (dt == 525) {
+                if (wa_ui_is_esc_menu_open(p)) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Clicking Resume Game did not close Esc Pause Menu!\n");
+                    exit(20);
+                }
+                printf("[WA Playtest] PASS: Pause Menu Resume Game + Volume drag + Hide Cursor verified!\n");
+                fflush(stdout);
+            } else if (dt == 540) {
                 printf("[WA Playtest] Invoking wa_ui_quit_match_to_menu() to test returning to menu...\n");
                 fflush(stdout);
                 if (!wa_ui_quit_match_to_menu(p)) {

@@ -27,10 +27,18 @@ WA_EXTRA_ENTRIES = {
 # Statically linked MSVC CRT _setjmp3 / longjmp (used by libpng error unwinding)
 WA_STATIC_SETJMP_VA = 0x006062CC
 WA_STATIC_LONGJMP_VA = 0x005D6926
-# CPU AI cooperative coroutine entry points (step/resume & yield) hooked by wa_coroutine.c
+# Runtime hooks intercepted by runtime/wa_coroutine.c (recomp_cheat_hook):
+# - 0x564760 / 0x564730: CPU AI cooperative coroutine step/resume & yield
+# - 0x541FE0: Weapon Panel sprite queue (Hide cursor toggle)
+# - 0x535046: Esc Pause Menu & Confirm Popup draw (Hide cursor toggle)
+# - 0x5408F0 / 0x535B10: Esc Pause Menu "Minimize Game" -> "Resume Game" on Android
 WA_HOOK_VAS = {
     0x00564760,
     0x00564730,
+    0x00541FE0,
+    0x00535046,
+    0x005408F0,
+    0x00535B10,
 }
 
 
