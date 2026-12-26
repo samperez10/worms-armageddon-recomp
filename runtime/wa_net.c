@@ -7,6 +7,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
@@ -16,6 +17,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef WA_ANDROID_APP
@@ -142,6 +144,40 @@ static void set_fd_nonblock(int fd, bool nb) {
     (void)fcntl(fd, F_SETFL, flags);
 }
 
+static void apply_low_latency_tcp_opts(int fd) {
+    if (fd < 0) return;
+    int one = 1;
+    // Disable Nagle's algorithm so small WA lockstep packets leave immediately (<1ms)
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_QUICKACK
+    // Disable 40ms delayed ACK on Linux/Android Wi-Fi
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
+#ifdef IPTOS_LOWDELAY
+    // Hint Wi-Fi WMM/QoS routers to prioritize WA packets in the interactive/low-delay queue
+    int tos = IPTOS_LOWDELAY;
+    (void)setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+#endif
+    // Cap socket buffers at 64 KB to prevent Wi-Fi bufferbloat while keeping lobby map transfers fast
+    int buf_sz = 65536;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+    // Keepalive probes prevent Wi-Fi routers/APs from dropping idle lobby or background sessions
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+    int idle = 10, intvl = 3, cnt = 4;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+}
+
+static uint64_t net_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
 static void read_guest_sockaddr_in(const uint8_t* mem, uint32_t va, struct sockaddr_in* out) {
     memset(out, 0, sizeof(*out));
     out->sin_family = AF_INET;
@@ -163,6 +199,12 @@ static void write_guest_sockaddr_in(uint8_t* mem, uint32_t va, uint32_t len_va, 
 }
 
 static uint32_t find_local_wifi_ipv4(void) {
+    static uint64_t cached_at_ms = 0;
+    static uint32_t cached_ip = 0;
+    uint64_t now = net_monotonic_ms();
+    if (cached_ip && (now - cached_at_ms) < 5000ull) {
+        return cached_ip;
+    }
     struct ifaddrs* ifa = NULL;
     uint32_t fallback = 0u;
     uint32_t best = 0u;
@@ -182,9 +224,9 @@ static uint32_t find_local_wifi_ipv4(void) {
         }
         freeifaddrs(ifa);
     }
-    if (best) return best;
-    if (fallback) return fallback;
-    return htonl(INADDR_LOOPBACK);
+    cached_ip = best ? best : (fallback ? fallback : htonl(INADDR_LOOPBACK));
+    cached_at_ms = now;
+    return cached_ip;
 }
 
 uint32_t wa_net_get_local_ipv4(void) {
@@ -192,6 +234,13 @@ uint32_t wa_net_get_local_ipv4(void) {
 }
 
 static uint32_t find_wifi_broadcast_ipv4(void) {
+    static uint64_t cached_at_ms = 0;
+    static uint32_t cached_bcast = 0;
+    static bool cached_valid = false;
+    uint64_t now = net_monotonic_ms();
+    if (cached_valid && (now - cached_at_ms) < 5000ull) {
+        return cached_bcast;
+    }
     struct ifaddrs* ifa = NULL;
     uint32_t fallback = 0u;
     uint32_t best = 0u;
@@ -213,7 +262,10 @@ static uint32_t find_wifi_broadcast_ipv4(void) {
         }
         freeifaddrs(ifa);
     }
-    return best ? best : fallback;
+    cached_bcast = best ? best : fallback;
+    cached_at_ms = now;
+    cached_valid = true;
+    return cached_bcast;
 }
 
 static uint32_t fill_guest_hostent(WAProcess* p, WANetState* st, const char* name, uint32_t ipv4_net) {
@@ -293,11 +345,11 @@ void wa_net_poll(WAProcess* p) {
             WA_NET_LOG("FD_CONNECT h=%#x so_err=%d (wsa=%u)", h, so_err, errno_to_wsa(so_err));
             if (s->async_mask & WA_FD_CONNECT) {
                 uint32_t werr = errno_to_wsa(so_err);
-                wa_post_msg(p, s->async_hwnd, s->async_msg, h, (werr << 16) | WA_FD_CONNECT);
+                wa_post_msg_priority(p, s->async_hwnd, s->async_msg, h, (werr << 16) | WA_FD_CONNECT);
             }
             if (s->connected && (s->async_mask & WA_FD_WRITE)) {
                 s->write_ready_pending = false;
-                wa_post_msg(p, s->async_hwnd, s->async_msg, h, WA_FD_WRITE);
+                wa_post_msg_priority(p, s->async_hwnd, s->async_msg, h, WA_FD_WRITE);
             }
             continue;
         }
@@ -306,14 +358,14 @@ void wa_net_poll(WAProcess* p) {
             if ((rev & POLLIN) && (s->async_mask & WA_FD_ACCEPT) && !s->accept_notified) {
                 s->accept_notified = true;
                 WA_NET_LOG("FD_ACCEPT h=%#x", h);
-                wa_post_msg(p, s->async_hwnd, s->async_msg, h, WA_FD_ACCEPT);
+                wa_post_msg_priority(p, s->async_hwnd, s->async_msg, h, WA_FD_ACCEPT);
             }
             continue;
         }
 
         if ((rev & POLLOUT) && s->write_ready_pending && (s->async_mask & WA_FD_WRITE)) {
             s->write_ready_pending = false;
-            wa_post_msg(p, s->async_hwnd, s->async_msg, h, WA_FD_WRITE);
+            wa_post_msg_priority(p, s->async_hwnd, s->async_msg, h, WA_FD_WRITE);
         }
 
         if (rev & (POLLIN | POLLHUP | POLLERR)) {
@@ -323,24 +375,125 @@ void wa_net_poll(WAProcess* p) {
                 if (pr > 0) {
                     if ((s->async_mask & WA_FD_READ) && !s->read_notified) {
                         s->read_notified = true;
-                        wa_post_msg(p, s->async_hwnd, s->async_msg, h, WA_FD_READ);
+                        wa_post_msg_priority(p, s->async_hwnd, s->async_msg, h, WA_FD_READ);
                     }
                 } else if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     if (!s->eof_sent && (s->async_mask & WA_FD_CLOSE)) {
                         s->eof_sent = true;
                         uint32_t werr = (pr < 0) ? errno_to_wsa(errno) : 0u;
                         WA_NET_LOG("FD_CLOSE h=%#x pr=%zd werr=%u", h, pr, werr);
-                        wa_post_msg(p, s->async_hwnd, s->async_msg, h, (werr << 16) | WA_FD_CLOSE);
+                        wa_post_msg_priority(p, s->async_hwnd, s->async_msg, h, (werr << 16) | WA_FD_CLOSE);
                     }
                 }
             } else {
                 if ((rev & POLLIN) && (s->async_mask & WA_FD_READ) && !s->read_notified) {
                     s->read_notified = true;
-                    wa_post_msg(p, s->async_hwnd, s->async_msg, h, WA_FD_READ);
+                    wa_post_msg_priority(p, s->async_hwnd, s->async_msg, h, WA_FD_READ);
                 }
             }
         }
     }
+}
+
+bool wa_net_has_active_session(WAProcess* p) {
+    WANetState* st = (WANetState*)p->net_state;
+    if (!st) return false;
+    for (int i = 0; i < WA_MAX_SOCKETS; i++) {
+        const WASocket* s = &st->socks[i];
+        if (!s->used || s->fd < 0 || s->type != SOCK_STREAM) continue;
+        if (s->listening || s->connecting || (s->connected && !s->eof_sent)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int32_t wa_net_get_rtt_ms(WAProcess* p) {
+    WANetState* st = (WANetState*)p->net_state;
+    if (!st) return -1;
+    int32_t best_ms = -1;
+#ifdef TCP_INFO
+    for (int i = 0; i < WA_MAX_SOCKETS; i++) {
+        const WASocket* s = &st->socks[i];
+        if (!s->used || s->fd < 0 || s->type != SOCK_STREAM) continue;
+        if (!s->connected || s->eof_sent) continue;
+        struct tcp_info ti;
+        socklen_t len = sizeof(ti);
+        memset(&ti, 0, sizeof(ti));
+        if (getsockopt(s->fd, IPPROTO_TCP, TCP_INFO, &ti, &len) == 0 && ti.tcpi_rtt > 0u) {
+            int32_t ms = (int32_t)((ti.tcpi_rtt + 500u) / 1000u);
+            if (ms < 1) ms = 1;
+            if (best_ms < 0 || ms < best_ms) best_ms = ms;
+        }
+    }
+#endif
+    return best_ms;
+}
+
+bool wa_net_wait_us(WAProcess* p, int wake_fd, uint32_t timeout_us) {
+    struct pollfd pfds[WA_MAX_SOCKETS + 1];
+    nfds_t nfds = 0;
+    int wake_idx = -1;
+
+    if (wake_fd >= 0) {
+        wake_idx = (int)nfds;
+        pfds[nfds].fd = wake_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
+
+    WANetState* st = (WANetState*)p->net_state;
+    if (st) {
+        for (int i = 0; i < WA_MAX_SOCKETS; i++) {
+            const WASocket* s = &st->socks[i];
+            if (!s->used || s->fd < 0 || !s->async_hwnd || !s->async_mask) continue;
+            short ev = 0;
+            if (s->connecting) {
+                ev |= POLLOUT;
+            } else if (s->listening) {
+                if ((s->async_mask & WA_FD_ACCEPT) && !s->accept_notified) ev |= POLLIN;
+            } else if (s->type == SOCK_DGRAM || s->connected) {
+                if (((s->async_mask & WA_FD_READ) && !s->read_notified) ||
+                    ((s->async_mask & WA_FD_CLOSE) && !s->eof_sent)) {
+                    ev |= POLLIN;
+                }
+                if ((s->async_mask & WA_FD_WRITE) && s->write_ready_pending) ev |= POLLOUT;
+            }
+            if (ev) {
+                pfds[nfds].fd = s->fd;
+                pfds[nfds].events = ev;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+        }
+    }
+
+    if (nfds == 0) {
+        if (timeout_us > 0u) usleep(timeout_us);
+        return false;
+    }
+
+    struct timespec ts;
+    ts.tv_sec = (time_t)(timeout_us / 1000000u);
+    ts.tv_nsec = (long)((timeout_us % 1000000u) * 1000u);
+    int rc = ppoll(pfds, nfds, &ts, NULL);
+    if (rc <= 0) return false;
+
+    bool net_ready = false;
+    for (nfds_t k = 0; k < nfds; k++) {
+        if (!pfds[k].revents) continue;
+        if ((int)k == wake_idx) {
+            uint64_t v = 0;
+            (void)read(wake_fd, &v, sizeof(v));
+        } else {
+            net_ready = true;
+        }
+    }
+    if (net_ready) {
+        wa_net_poll(p);
+    }
+    return true;
 }
 
 static const char* wsock_resolve_ordinal(const char* name) {
@@ -500,6 +653,8 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
             if (p_type == SOCK_DGRAM) {
                 (void)setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+            } else if (p_type == SOCK_STREAM) {
+                apply_low_latency_tcp_opts(fd);
             }
             uint32_t h = alloc_sock_slot(st, fd, p_type);
             if (h == WA_INVALID_SOCKET) {
@@ -580,6 +735,7 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             }
             WASocket* ns = get_sock(st, nh);
             if (ns) {
+                apply_low_latency_tcp_opts(cfd);
                 ns->connected = true;
                 ns->nonblock = s->nonblock;
                 set_fd_nonblock(cfd, ns->nonblock);
@@ -641,6 +797,7 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             }
             WASocket* ns = get_sock(st, nh);
             if (ns) {
+                apply_low_latency_tcp_opts(cfd);
                 ns->connected = true;
                 ns->nonblock = s->nonblock;
                 set_fd_nonblock(cfd, ns->nonblock);
@@ -756,6 +913,8 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
                 } else if (optname == 0x0004u) { // SO_REUSEADDR
                     rc = getsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, &val, &slen);
                 }
+            } else if (level == 6u && optname == 1u) { // IPPROTO_TCP + TCP_NODELAY
+                rc = getsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &val, &slen);
             }
             if (rc < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
@@ -821,7 +980,8 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             return true;
         }
         if (!strcmp(name, "recv")) {
-            WASocket* s = get_sock(st, wa_arg(c, 0));
+            uint32_t h = wa_arg(c, 0);
+            WASocket* s = get_sock(st, h);
             uint32_t buf_va = wa_arg(c, 1), len = wa_arg(c, 2), flags = wa_arg(c, 3);
             if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 4, 0xffffffffu); return true; }
             int pflags = (flags & 2u) ? MSG_PEEK : 0;
@@ -831,6 +991,19 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
                 st->wsa_last_error = errno_to_wsa(errno);
                 wa_ret(c, 4, 0xffffffffu);
             } else {
+                if (r > 0 && !(flags & 2u) && s->type == SOCK_STREAM) {
+#ifdef TCP_QUICKACK
+                    int one = 1;
+                    (void)setsockopt(s->fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
+                    // Immediately re-arm FD_READ if additional lockstep packets are already buffered
+                    int avail = 0;
+                    if (s->async_hwnd && (s->async_mask & WA_FD_READ) &&
+                        ioctl(s->fd, FIONREAD, &avail) == 0 && avail > 0) {
+                        s->read_notified = true;
+                        wa_post_msg_priority(p, s->async_hwnd, s->async_msg, h, WA_FD_READ);
+                    }
+                }
                 st->wsa_last_error = 0u;
                 wa_ret(c, 4, (uint32_t)r);
             }

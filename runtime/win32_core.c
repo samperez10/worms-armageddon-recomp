@@ -13,14 +13,32 @@
 #include <time.h>
 #include <unistd.h>
 
-static uint32_t monotonic_ms(void) {
+static uint64_t monotonic_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static uint32_t monotonic_ms(void) {
+    return (uint32_t)(monotonic_us() / 1000ull);
+}
+
+uint64_t wa_now_us(WAProcess* p) {
+#ifdef WA_ANDROID_APP
+    uint64_t now = monotonic_us();
+    uint64_t sub = p->boot_us + p->paused_us;
+    return (now >= sub) ? (now - sub) : 0ull;
+#else
+    return (uint64_t)((monotonic_ms() - p->boot_ms) + (uint32_t)p->time_offset_ms) * 1000ull;
+#endif
 }
 
 uint32_t wa_now_ms(WAProcess* p) {
+#ifdef WA_ANDROID_APP
+    return (uint32_t)(wa_now_us(p) / 1000ull);
+#else
     return (monotonic_ms() - p->boot_ms) + (uint32_t)p->time_offset_ms;
+#endif
 }
 
 // ---------------- Heap Allocator (32-byte header with size + power-of-2 freelist) ----------------
@@ -459,7 +477,8 @@ void wa_process_init(WAProcess* p, uint8_t* arena, const char* game_dir, const c
     p->game_dir = game_dir;
     p->save_dir = save_dir;
     p->heap_next = WA_HEAP_START;
-    p->boot_ms = monotonic_ms();
+    p->boot_us = monotonic_us();
+    p->boot_ms = (uint32_t)(p->boot_us / 1000ull);
     p->next_hwnd = 0x00010000u;
     p->fb_width = 640u;
     p->fb_height = 480u;
@@ -1138,8 +1157,14 @@ bool wa_kernel32_call(WAProcess* p, const char* name) {
     if (!strcmp(name, "GetTickCount")) { wa_ret(c, 0, wa_now_ms(p)); return true; }
     if (!strcmp(name, "Sleep")) {
         uint32_t ms = wa_arg(c, 0);
+#ifdef WA_ANDROID_APP
+        // Keep exact 1:1 real wall-clock cadence on Android (zero lockstep drift between devices!)
+        p->sleep_hint_ms = ms;
+#else
         p->time_offset_ms += (ms > 16u ? 16u : ms);
+#endif
         if (p->on_idle) p->on_idle(p);
+        p->sleep_hint_ms = 0u;
         wa_ret(c, 1, 0);
         return true;
     }
@@ -1151,7 +1176,7 @@ bool wa_kernel32_call(WAProcess* p, const char* name) {
     }
     if (!strcmp(name, "QueryPerformanceCounter")) {
         uint32_t lp = wa_arg(c, 0);
-        uint64_t us = (uint64_t)wa_now_ms(p) * 1000ull;
+        uint64_t us = wa_now_us(p);
         if (lp) { mem_wr32(c->mem, lp, (uint32_t)us); mem_wr32(c->mem, lp + 4u, (uint32_t)(us >> 32)); }
         wa_ret(c, 1, 1u);
         return true;

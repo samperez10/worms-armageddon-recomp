@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 static jmp_buf g_exit_jmp;
@@ -698,6 +699,42 @@ static int run_net_loopback_test(void) {
     if (call_ws(p, "getsockopt", 5, a_gso) != 0u || mem_rd32(arena, optval_va) != 0u) {
         fprintf(stderr, "getsockopt(SO_ERROR) failed\n"); return 42;
     }
+    // Verify TCP_NODELAY is enabled automatically on both client and accepted server sockets
+    uint32_t a_nodelay_cli[5] = {cli, 6u, 1u, optval_va, optlen_va};
+    if (call_ws(p, "getsockopt", 5, a_nodelay_cli) != 0u || mem_rd32(arena, optval_va) == 0u) {
+        fprintf(stderr, "TCP_NODELAY not enabled on client socket\n"); return 48;
+    }
+    uint32_t a_nodelay_acc[5] = {acc, 6u, 1u, optval_va, optlen_va};
+    if (call_ws(p, "getsockopt", 5, a_nodelay_acc) != 0u || mem_rd32(arena, optval_va) == 0u) {
+        fprintf(stderr, "TCP_NODELAY not enabled on accepted socket\n"); return 49;
+    }
+    if (!wa_net_has_active_session(p)) {
+        fprintf(stderr, "wa_net_has_active_session() should be true while connected\n"); return 50;
+    }
+    // Verify event-driven wa_net_wait_us wakes in < 5ms when a packet arrives + priority queue ordering
+    p->msg_head = p->msg_tail = p->msg_count = 0;
+    wa_post_msg(p, 0x10001u, 0x0200u, 0u, 1u); // trailing WM_MOUSEMOVE noise
+    wa_post_msg(p, 0x10001u, 0x0200u, 0u, 2u);
+    uint32_t a_async_acc[4] = {acc, 0x10001u, 0x047bu, 0x01u}; // FD_READ
+    call_ws(p, "WSAAsyncSelect", 4, a_async_acc);
+    if (call_ws(p, "send", 4, a_send) != (uint32_t)strlen(msg)) { fprintf(stderr, "send2 failed\n"); return 51; }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    bool woke = wa_net_wait_us(p, -1, 50000u);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double wake_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    if (!woke || wake_ms >= 5.0) {
+        fprintf(stderr, "wa_net_wait_us slow or did not wake: woke=%d ms=%.3f\n", (int)woke, wake_ms);
+        return 52;
+    }
+    if (p->msg_count < 3u || p->msgs[p->msg_head].msg != 0x047bu) {
+        fprintf(stderr, "priority 0x47b socket msg did not jump ahead of WM_MOUSEMOVE (head=0x%x)\n",
+                p->msgs[p->msg_head].msg);
+        return 53;
+    }
+    int32_t rtt_ms = wa_net_get_rtt_ms(p);
+    // Drain the second payload cleanly
+    call_ws(p, "recv", 4, a_recv);
     uint32_t cli2 = call_ws(p, "socket", 3, a_sock);
     uint32_t a_conn2[3] = {cli2, sa_va, 16u};
     if (call_ws(p, "connect", 3, a_conn2) != 0u) { fprintf(stderr, "connect2 failed\n"); return 43; }
@@ -733,10 +770,13 @@ static int run_net_loopback_test(void) {
     call_ws(p, "closesocket", 1, a_cl1);
     call_ws(p, "closesocket", 1, a_cl2);
     call_ws(p, "closesocket", 1, a_cl3);
+    if (wa_net_has_active_session(p)) {
+        fprintf(stderr, "wa_net_has_active_session() should be false after closing all TCP sockets\n"); return 54;
+    }
     call_ws(p, "WSACleanup", 0, NULL);
 
-    printf("[WA NetLoopback] PASS: real POSIX Winsock2 TCP (WSAAccept + accept + getsockopt) + UDP + WSAAsyncSelect FD_ACCEPT + payload '%s' on port %u!\n",
-           (const char*)(arena + rx_va), host_port);
+    printf("[WA NetLoopback] PASS: TCP_NODELAY + wa_net_wait_us (%.3f ms) + priority 0x47b + RTT=%d ms + active_session lifecycle + UDP on port %u!\n",
+           wake_ms, rtt_ms, host_port);
     fflush(stdout);
     wa_process_destroy(p);
     free(p);

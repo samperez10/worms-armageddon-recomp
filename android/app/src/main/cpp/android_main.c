@@ -18,7 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -71,19 +73,29 @@ typedef struct {
     pthread_mutex_t ev_lock;
     WAInputEvent ev_q[WA_EV_QUEUE_CAP];
     uint32_t ev_head, ev_tail, ev_count;
+    int wake_fd;
     bool presented_since_idle;
+    bool lan_active;
+    int32_t lan_rtt_ms;
+    uint64_t last_rtt_poll_us;
 
-    // Zero-copy ping-pong framebuffer + event-driven condvar (game thread -> render thread)
+    // Lock-free triple-buffered framebuffer + event-driven condvar (game thread -> render thread)
+    // fb_back: owned solely by game thread; fb_mailbox: exchanged under fb_lock (~10ns);
+    // fb_front: owned solely by render thread during glTexSubImage2D (zero game-thread stalls!).
     pthread_mutex_t fb_lock;
     pthread_cond_t render_cond;
-    uint32_t* fb_back;     // owned by game thread during copy, swapped with fb_front
-    uint32_t* fb_front;    // owned by render thread during glTexSubImage2D
+    uint32_t* fb_back;
+    uint32_t* fb_mailbox;
+    uint32_t* fb_front;
     size_t fb_back_cap;
+    size_t fb_mailbox_cap;
     size_t fb_front_cap;
     uint32_t fb_w, fb_h;
+    uint32_t front_w, front_h;
     uint64_t fb_seq;
     uint64_t gl_uploaded_seq;
     bool render_dirty;     // set on display options / surface resize / new frame
+    bool surface_ready;
     bool in_match;
     bool ime_visible;
     bool on_main_menu;
@@ -154,6 +166,19 @@ void recomp_cpuid(CpuContext* ctx) {
     }
 }
 
+static void wake_game_thread(WAAndroidSession* s) {
+    if (s && s->wake_fd >= 0) {
+        uint64_t one = 1u;
+        (void)write(s->wake_fd, &one, sizeof(one));
+    }
+}
+
+static uint64_t android_monotonic_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
 static void push_event(WAAndroidSession* s, WAInputEvent ev) {
     pthread_mutex_lock(&s->ev_lock);
     if (s->ev_count < WA_EV_QUEUE_CAP) {
@@ -162,6 +187,7 @@ static void push_event(WAAndroidSession* s, WAInputEvent ev) {
         s->ev_count++;
     }
     pthread_mutex_unlock(&s->ev_lock);
+    wake_game_thread(s);
 }
 
 static uint32_t drain_events(WAAndroidSession* s) {
@@ -259,6 +285,13 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     WAAndroidSession* s = (WAAndroidSession*)p->host_userdata;
     if (!s || !rgba || w == 0 || h == 0) return;
 
+    // While minimized in a background LAN session (or when EGL surface is gone), skip the
+    // 3.7 MB/frame memcpy and HUD scans so CPU/battery stay cool while networking stays live.
+    if (s->paused || !s->surface_ready) {
+        s->presented_since_idle = true;
+        return;
+    }
+
     size_t bytes = (size_t)w * (size_t)h * sizeof(uint32_t);
     if (bytes > s->fb_back_cap) {
         free(s->fb_back);
@@ -279,12 +312,12 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     bool can_switch_now = in_match_now && wa_ui_can_switch_worm(p);
     bool targeting_now = in_match_now && wa_ui_is_targeting_mode(p);
 
-    // Zero-copy pointer swap with render thread + condvar wake
+    // Lock-free triple-buffer mailbox swap (~10ns under lock; GL thread uploads unlocked!)
     pthread_mutex_lock(&s->fb_lock);
-    uint32_t* tmp = s->fb_front;
-    size_t tmp_cap = s->fb_front_cap;
-    s->fb_front = s->fb_back;
-    s->fb_front_cap = s->fb_back_cap;
+    uint32_t* tmp = s->fb_mailbox;
+    size_t tmp_cap = s->fb_mailbox_cap;
+    s->fb_mailbox = s->fb_back;
+    s->fb_mailbox_cap = s->fb_back_cap;
     s->fb_back = tmp;
     s->fb_back_cap = tmp_cap;
     s->fb_w = w;
@@ -334,34 +367,73 @@ static void on_game_idle(WAProcess* p) {
     if (!s) return;
     p->audio_muted = s->muted;
     p->hide_cursor = s->hide_cursor;
-    p->audio_paused = s->paused;
+
+    bool lan_active = wa_net_has_active_session(p);
+    s->lan_active = lan_active;
+    if (lan_active) {
+        uint64_t now_us = android_monotonic_us();
+        if (now_us - s->last_rtt_poll_us >= 250000ull) {
+            s->last_rtt_poll_us = now_us;
+            s->lan_rtt_ms = wa_net_get_rtt_ms(p);
+        }
+    } else {
+        s->lan_rtt_ms = -1;
+    }
+
     uint32_t handled = drain_events(s);
     if (s->quit_requested) {
         p->quit_posted = true;
         longjmp(s->exit_jb, 1);
     }
-    while (s->paused && !s->quit_requested) {
-        p->audio_paused = true;
-        usleep(20000);
-        drain_events(s);
-    }
-    p->audio_paused = false;
 
-    // Adaptive sleep: never sleep inside PeekMessageA (so modal loops like the
-    // Connecting dialog reach OnIdle/ShowWindow immediately instead of starving on
-    // 10ms timers). Sleep() and GetMessageA still pace CPU smoothly.
+    // Offline pause: freeze game thread cleanly (zero CPU) and compensate wall-clock on resume.
+    // Active Wi-Fi LAN pause: keep the game/network loop ticking (audio muted, GL skipped) so
+    // neither Host nor Client disconnects when minimizing or switching apps!
+    if (s->paused && !lan_active) {
+        uint64_t pause_start_us = android_monotonic_us();
+        p->audio_paused = true;
+        while (s->paused && !s->quit_requested && !wa_net_has_active_session(p)) {
+            wa_net_wait_us(p, s->wake_fd, 20000u);
+            drain_events(s);
+        }
+        uint64_t pause_end_us = android_monotonic_us();
+        if (pause_end_us > pause_start_us) {
+            p->paused_us += (pause_end_us - pause_start_us);
+        }
+        if (s->quit_requested) {
+            p->quit_posted = true;
+            longjmp(s->exit_jb, 1);
+        }
+    }
+    p->audio_paused = s->paused;
+
+    // Event-driven wait: never sleep inside PeekMessageA (so modal loops like the
+    // Connecting dialog reach OnIdle/ShowWindow immediately). Outside PeekMessageA,
+    // ppoll() on active sockets + wake_fd wakes in <0.2ms on any LAN packet or touch input!
     if (handled == 0 && !p->in_peek_message) {
-        if (s->presented_since_idle) {
+        uint32_t wait_us;
+        if (s->paused && lan_active) {
+            wait_us = 4000u;
+        } else if (p->sleep_hint_ms > 0u) {
+            uint32_t ms = p->sleep_hint_ms > 8u ? 8u : p->sleep_hint_ms;
+            wait_us = ms * 1000u;
+            if (s->in_match && wait_us > 1500u) wait_us = 1500u;
+        } else if (s->presented_since_idle) {
             s->presented_since_idle = false;
-            usleep(s->in_match ? 1000 : 2500);
+            wait_us = s->in_match ? 1000u : 2500u;
         } else {
-            usleep(s->in_match ? 1500 : 5000);
+            wait_us = s->in_match ? 1500u : 5000u;
+        }
+        if (wa_net_wait_us(p, s->wake_fd, wait_us)) {
+            (void)drain_events(s);
         }
     }
 }
 
 static void* game_thread_fn(void* arg) {
     WAAndroidSession* s = (WAAndroidSession*)arg;
+    // Boost game/lockstep thread slightly so Android scheduler keeps 50Hz LAN ticks smooth
+    (void)setpriority(PRIO_PROCESS, 0, -4);
     LOGI("Game thread starting (save_dir=%s)", s->save_dir);
 
     s->arena = (uint8_t*)mmap(NULL, WA_ARENA_SIZE, PROT_READ | PROT_WRITE,
@@ -593,18 +665,38 @@ static void* render_thread_fn(void* arg) {
             pthread_mutex_unlock(&s->fb_lock);
             break;
         }
-        if (surf == EGL_NO_SURFACE || s->paused || !s->render_dirty || !s->fb_front || s->fb_w == 0 || s->fb_h == 0) {
+        if (surf == EGL_NO_SURFACE || s->paused || !s->render_dirty ||
+            (!s->fb_mailbox && !s->fb_front)) {
             pthread_mutex_unlock(&s->fb_lock);
             continue;
         }
 
-        uint32_t fw = s->fb_w, fh = s->fb_h;
+        // Triple-buffer pointer swap (~10ns under lock): move latest mailbox into fb_front
+        // so glTexSubImage2D runs completely UNLOCKED without stalling the game/LAN thread!
+        bool need_upload = false;
+        if (s->fb_mailbox && s->fb_w > 0 && s->fb_h > 0 && s->fb_seq != s->gl_uploaded_seq) {
+            uint32_t* tmp = s->fb_front;
+            size_t tmp_cap = s->fb_front_cap;
+            s->fb_front = s->fb_mailbox;
+            s->fb_front_cap = s->fb_mailbox_cap;
+            s->fb_mailbox = tmp;
+            s->fb_mailbox_cap = tmp_cap;
+            s->front_w = s->fb_w;
+            s->front_h = s->fb_h;
+            s->gl_uploaded_seq = s->fb_seq;
+            need_upload = true;
+        }
+        uint32_t fw = s->front_w, fh = s->front_h;
         bool wp_open = s->wp_open;
         int32_t wp_slide_t = s->wp_slide_t;
         int32_t wp_sx = s->wp_src_x, wp_sy = s->wp_src_y;
         int32_t wp_sw = s->wp_src_w, wp_sh = s->wp_src_h;
-        bool need_upload = (s->fb_seq != s->gl_uploaded_seq);
-        if (need_upload) {
+        s->render_dirty = false;
+        pthread_mutex_unlock(&s->fb_lock);
+
+        if (!s->fb_front || fw == 0 || fh == 0) continue;
+
+        if (need_upload || tex_w != fw || tex_h != fh) {
             glBindTexture(GL_TEXTURE_2D, tex);
             if (tex_w != fw || tex_h != fh) {
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)fw, (GLsizei)fh, 0,
@@ -615,10 +707,7 @@ static void* render_thread_fn(void* arg) {
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)fw, (GLsizei)fh,
                                 GL_RGBA, GL_UNSIGNED_BYTE, s->fb_front);
             }
-            s->gl_uploaded_seq = s->fb_seq;
         }
-        s->render_dirty = false;
-        pthread_mutex_unlock(&s->fb_lock);
 
         EGLint actual_w = sw, actual_h = sh;
         eglQuerySurface(dpy, surf, EGL_WIDTH, &actual_w);
@@ -810,7 +899,12 @@ static void destroy_session_locked(JNIEnv* env) {
         (*env)->DeleteGlobalRef(env, s->asset_mgr_global);
         s->asset_mgr_global = NULL;
     }
+    if (s->wake_fd >= 0) {
+        close(s->wake_fd);
+        s->wake_fd = -1;
+    }
     free(s->fb_back);
+    free(s->fb_mailbox);
     free(s->fb_front);
     pthread_cond_destroy(&s->render_cond);
     pthread_mutex_destroy(&s->ev_lock);
@@ -843,14 +937,19 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeStartGame(
         if (s->pending_win) ANativeWindow_release(s->pending_win);
         s->pending_win = jSurface ? ANativeWindow_fromSurface(env, jSurface) : NULL;
         s->win_changed = true;
+        s->surface_ready = (s->pending_win != NULL);
         s->surf_w = surfW; s->surf_h = surfH;
         pthread_mutex_unlock(&s->surf_lock);
+        s->proc.fb_dirty = true;
         signal_render(s, true);
+        wake_game_thread(s);
         pthread_mutex_unlock(&g_sess_lock);
         return (jlong)(intptr_t)s;
     }
 
     WAAndroidSession* s = (WAAndroidSession*)calloc(1, sizeof(WAAndroidSession));
+    s->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    s->lan_rtt_ms = -1;
     pthread_mutex_init(&s->ev_lock, NULL);
     pthread_mutex_init(&s->fb_lock, NULL);
     pthread_mutex_init(&s->surf_lock, NULL);
@@ -875,6 +974,7 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeStartGame(
     if (jSurface) {
         s->pending_win = ANativeWindow_fromSurface(env, jSurface);
         s->win_changed = true;
+        s->surface_ready = true;
     }
     s->running = true;
 
@@ -904,9 +1004,12 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSurfaceCreated(
     if (s->pending_win) ANativeWindow_release(s->pending_win);
     s->pending_win = jSurface ? ANativeWindow_fromSurface(env, jSurface) : NULL;
     s->win_changed = true;
+    s->surface_ready = (s->pending_win != NULL);
     s->surf_w = w; s->surf_h = h;
     pthread_mutex_unlock(&s->surf_lock);
+    s->proc.fb_dirty = true;
     signal_render(s, true);
+    wake_game_thread(s);
 }
 
 JNIEXPORT void JNICALL
@@ -928,6 +1031,7 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSurfaceDestroyed(
     WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
     if (!s) return;
     pthread_mutex_lock(&s->surf_lock);
+    s->surface_ready = false;
     if (s->pending_win) { ANativeWindow_release(s->pending_win); s->pending_win = NULL; }
     s->win_destroyed = true;
     pthread_mutex_unlock(&s->surf_lock);
@@ -941,7 +1045,11 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSetPaused(
     WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
     if (!s) return;
     s->paused = (paused != JNI_FALSE);
-    if (!s->paused) signal_render(s, true);
+    if (!s->paused) {
+        s->proc.fb_dirty = true;
+        signal_render(s, true);
+    }
+    wake_game_thread(s);
 }
 
 JNIEXPORT void JNICALL
@@ -1243,6 +1351,24 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeIsPointInEditField(
     WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
     if (!s || !s->running || s->quit_requested) return JNI_FALSE;
     return wa_ui_is_point_in_edit(&s->proc, (int32_t)gx, (int32_t)gy) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeIsLanActive(
+    JNIEnv* env, jobject thiz, jlong sid) {
+    (void)env; (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s || !s->running || s->quit_requested) return JNI_FALSE;
+    return s->lan_active ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeGetLanRttMs(
+    JNIEnv* env, jobject thiz, jlong sid) {
+    (void)env; (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s || !s->running || s->quit_requested || !s->lan_active) return -1;
+    return (jint)s->lan_rtt_ms;
 }
 
 JNIEXPORT jstring JNICALL

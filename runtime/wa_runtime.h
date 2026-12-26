@@ -31,7 +31,7 @@
 #define WA_MAX_CLASSES       128
 #define WA_MAX_WINDOWS       1024
 #define WA_MAX_PROPS         32
-#define WA_MAX_MSGS          512
+#define WA_MAX_MSGS          2048
 #define WA_MAX_TIMERS        64
 #define WA_MAX_GDI_OBJS      4096
 #define WA_MAX_DCS           256
@@ -246,6 +246,9 @@ typedef struct WAProcess {
     uint64_t tls_used;
     uint64_t time_offset_ms;
     uint32_t boot_ms;
+    uint64_t boot_us;
+    uint64_t paused_us;
+    uint32_t sleep_hint_ms;
     bool quit_posted;
     uint32_t exit_code;
     jmp_buf* exit_jump;
@@ -267,6 +270,7 @@ typedef struct WAProcess {
     // Window manager & UI
     WAWndClass classes[WA_MAX_CLASSES];
     WAWindow windows[WA_MAX_WINDOWS];
+    int max_win_slot;
     uint32_t next_hwnd;
     uint32_t main_hwnd;
     uint32_t active_hwnd;
@@ -365,6 +369,7 @@ static inline void wa_ret(CpuContext* cpu, unsigned stdcall_args, uint32_t val) 
 void wa_process_init(WAProcess* p, uint8_t* arena, const char* game_dir, const char* save_dir);
 void wa_process_destroy(WAProcess* p);
 uint32_t wa_now_ms(WAProcess* p);
+uint64_t wa_now_us(WAProcess* p);
 void wa_set_resolution(WAProcess* p, uint32_t w, uint32_t h);
 
 // Allocator & path / VFS helpers
@@ -405,6 +410,10 @@ void wa_gdi_init(WAProcess* p);
 void wa_audio_destroy(WAProcess* p);
 void wa_coroutine_destroy_all(WAProcess* p);
 void wa_net_poll(WAProcess* p);
+bool wa_net_has_active_session(WAProcess* p);
+bool wa_net_wait_us(WAProcess* p, int wake_fd, uint32_t timeout_us);
+int32_t wa_net_get_rtt_ms(WAProcess* p);
+uint32_t wa_net_get_local_ipv4(void);
 void wa_net_destroy(WAProcess* p);
 void wa_leadtools_destroy(void);
 bool wa_dsound_com_call(WAProcess* p, uint32_t va);
@@ -412,6 +421,7 @@ void wa_audio_mix_frames(WAProcess* p, float* out_stereo, uint32_t frame_count);
 bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va);
 uint32_t wa_call_wndproc(WAProcess* p, uint32_t proc_va, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 bool wa_post_msg(WAProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+bool wa_post_msg_priority(WAProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 void wa_present_framebuffer(WAProcess* p);
 bool wa_find_resource(WAProcess* p, uint32_t type_id, const char* type_name,
                       uint32_t res_id, const char* res_name,

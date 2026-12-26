@@ -23,7 +23,9 @@ void wa_ui_get_window_origin(WAProcess* p, uint32_t hwnd, int32_t* out_x, int32_
 
 static WAWindow* find_win(WAProcess* p, uint32_t hwnd) {
     if (!hwnd) return NULL;
-    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+    int limit = p->max_win_slot;
+    if (limit >= WA_MAX_WINDOWS) limit = WA_MAX_WINDOWS - 1;
+    for (int i = 0; i <= limit; i++) {
         if (p->windows[i].used && p->windows[i].hwnd == hwnd) return &p->windows[i];
     }
     return NULL;
@@ -545,7 +547,9 @@ static uint32_t hit_test_window_at(WAProcess* p, int32_t x, int32_t y, bool use_
     if (use_capture && p->capture_hwnd && find_win(p, p->capture_hwnd)) return p->capture_hwnd;
     uint32_t best = p->main_hwnd;
     int best_depth = -1;
-    for (int i = WA_MAX_WINDOWS - 1; i >= 0; i--) {
+    int limit = p->max_win_slot;
+    if (limit >= WA_MAX_WINDOWS) limit = WA_MAX_WINDOWS - 1;
+    for (int i = limit; i >= 0; i--) {
         WAWindow* w = &p->windows[i];
         if (!w->used || !w->visible) continue;
         // Check ancestor visibility and depth
@@ -984,6 +988,20 @@ void wa_inject_mouse_move(WAProcess* p, int32_t x, int32_t y) {
     int32_t ox = 0, oy = 0;
     wa_ui_get_window_origin(p, target, &ox, &oy);
     uint32_t lp = ((uint32_t)((y - oy) & 0xffff) << 16) | (uint32_t)((x - ox) & 0xffff);
+    // Coalesce back-to-back WM_MOUSEMOVE events for the same target window so 120Hz touch
+    // dragging never floods the message queue ahead of LAN socket events.
+    if (p->msg_count > 0u) {
+        uint32_t last_idx = (p->msg_tail + WA_MAX_MSGS - 1u) % WA_MAX_MSGS;
+        WAMsg* last = &p->msgs[last_idx];
+        if (last->msg == 0x0200u && last->hwnd == target) {
+            last->wparam = p->mouse_buttons;
+            last->lparam = lp;
+            last->time = wa_now_ms(p);
+            last->x = x;
+            last->y = y;
+            return;
+        }
+    }
     wa_post_msg(p, target, 0x0200u, p->mouse_buttons, lp);
 }
 
@@ -1200,7 +1218,9 @@ static bool tree_needs_paint(WAProcess* p, uint32_t hwnd) {
     WAWindow* w = find_win(p, hwnd);
     if (!w || !w->visible) return false;
     if (w->needs_paint) return true;
-    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+    int limit = p->max_win_slot;
+    if (limit >= WA_MAX_WINDOWS) limit = WA_MAX_WINDOWS - 1;
+    for (int i = 0; i <= limit; i++) {
         if (p->windows[i].used && p->windows[i].parent == hwnd && tree_needs_paint(p, p->windows[i].hwnd)) return true;
     }
     return false;
@@ -1249,11 +1269,15 @@ static void tick_timers_and_paint(WAProcess* p) {
         }
     }
     bool painted = false;
-    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
-        WAWindow* w = &p->windows[i];
-        if (w->used && w->visible && !w->parent && tree_needs_paint(p, w->hwnd)) {
-            paint_window_tree(p, w->hwnd);
-            painted = true;
+    if (!p->in_game_opengl) {
+        int limit = p->max_win_slot;
+        if (limit >= WA_MAX_WINDOWS) limit = WA_MAX_WINDOWS - 1;
+        for (int i = 0; i <= limit; i++) {
+            WAWindow* w = &p->windows[i];
+            if (w->used && w->visible && !w->parent && tree_needs_paint(p, w->hwnd)) {
+                paint_window_tree(p, w->hwnd);
+                painted = true;
+            }
         }
     }
     if (painted || p->fb_dirty) {
@@ -1271,6 +1295,50 @@ bool wa_post_msg(WAProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_
     return true;
 }
 
+bool wa_post_msg_priority(WAProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    // Preserve strict FIFO ordering among socket/user messages (>= 0x0400) while ensuring
+    // LAN packets never sit behind queued WM_MOUSEMOVE or get dropped if the queue is full.
+    if (p->msg_count >= WA_MAX_MSGS) {
+        // Evict the newest WM_MOUSEMOVE if queue is completely full
+        for (uint32_t k = 0; k < p->msg_count; k++) {
+            uint32_t idx = (p->msg_head + k) % WA_MAX_MSGS;
+            if (p->msgs[idx].msg == 0x0200u) {
+                for (uint32_t j = k; j + 1u < p->msg_count; j++) {
+                    p->msgs[(p->msg_head + j) % WA_MAX_MSGS] = p->msgs[(p->msg_head + j + 1u) % WA_MAX_MSGS];
+                }
+                p->msg_tail = (p->msg_tail + WA_MAX_MSGS - 1u) % WA_MAX_MSGS;
+                p->msg_count--;
+                break;
+            }
+        }
+        if (p->msg_count >= WA_MAX_MSGS) return false;
+    }
+    // Find first trailing WM_MOUSEMOVE / WM_TIMER after all non-noise messages so network
+    // messages stay FIFO relative to each other and jump ahead of mouse-move bursts.
+    uint32_t insert_pos = p->msg_count;
+    while (insert_pos > 0u) {
+        uint32_t prev_idx = (p->msg_head + insert_pos - 1u) % WA_MAX_MSGS;
+        uint32_t pm = p->msgs[prev_idx].msg;
+        if (pm == 0x0200u || pm == 0x0113u) {
+            insert_pos--;
+        } else {
+            break;
+        }
+    }
+    if (insert_pos == p->msg_count) {
+        return wa_post_msg(p, hwnd, msg, wp, lp);
+    }
+    for (uint32_t j = p->msg_count; j > insert_pos; j--) {
+        p->msgs[(p->msg_head + j) % WA_MAX_MSGS] = p->msgs[(p->msg_head + j - 1u) % WA_MAX_MSGS];
+    }
+    WAMsg* m = &p->msgs[(p->msg_head + insert_pos) % WA_MAX_MSGS];
+    m->hwnd = hwnd; m->msg = msg; m->wparam = wp; m->lparam = lp;
+    m->time = wa_now_ms(p); m->x = p->mouse_x; m->y = p->mouse_y;
+    p->msg_tail = (p->msg_tail + 1u) % WA_MAX_MSGS;
+    p->msg_count++;
+    return true;
+}
+
 static uint32_t create_window_internal(WAProcess* p, const char* cls_name, const char* title,
                                        uint32_t style, uint32_t ex_style, int32_t x, int32_t y,
                                        int32_t w, int32_t h, uint32_t parent, uint32_t ctrl_id,
@@ -1279,6 +1347,7 @@ static uint32_t create_window_internal(WAProcess* p, const char* cls_name, const
     int slot = -1;
     for (int i = 0; i < WA_MAX_WINDOWS; i++) if (!p->windows[i].used) { slot = i; break; }
     if (slot < 0) return 0;
+    if (slot > p->max_win_slot) p->max_win_slot = slot;
     WAWindow* win = &p->windows[slot];
     memset(win, 0, sizeof(*win));
     win->used = true;
@@ -1402,6 +1471,9 @@ static void destroy_send_ncdestroy_and_free(WAProcess* p, uint32_t hwnd) {
     w->lb_count = w->lb_cap = 0;
     w->visible = false;
     w->used = false;
+    while (p->max_win_slot > 0 && !p->windows[p->max_win_slot].used) {
+        p->max_win_slot--;
+    }
 }
 
 static void destroy_window_recursive(WAProcess* p, uint32_t hwnd) {

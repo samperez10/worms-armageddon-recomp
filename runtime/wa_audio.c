@@ -101,7 +101,25 @@ static void start_audio_device_if_needed(WAProcess* p, WAAudioState* st) {
     cfg.sampleRate = WA_MIX_RATE;
     cfg.dataCallback = wa_ma_callback;
     cfg.pUserData = p;
+#ifdef WA_ANDROID_APP
+    // Low-latency AAudio profile (~15-20ms) so footsteps, jumps, and explosions sync tightly in LAN
+    cfg.performanceProfile = ma_performance_profile_low_latency;
+    cfg.periodSizeInMilliseconds = 10;
+    cfg.periods = 2;
+    ma_result rc = ma_device_init(NULL, &cfg, &st->device);
+    if (rc != MA_SUCCESS) {
+        cfg.periodSizeInMilliseconds = 0;
+        cfg.periods = 0;
+        rc = ma_device_init(NULL, &cfg, &st->device);
+    }
+    if (rc != MA_SUCCESS) {
+        cfg.performanceProfile = ma_performance_profile_conservative;
+        rc = ma_device_init(NULL, &cfg, &st->device);
+    }
+    if (rc == MA_SUCCESS) {
+#else
     if (ma_device_init(NULL, &cfg, &st->device) == MA_SUCCESS) {
+#endif
         if (ma_device_start(&st->device) == MA_SUCCESS) {
             st->device_started = true;
         } else {
@@ -393,6 +411,9 @@ bool wa_dsound_com_call(WAProcess* p, uint32_t va) {
                 if (b->owns_data && b->data_va) wa_heap_free(p, b->data_va);
                 if (b->obj_va) wa_heap_free(p, b->obj_va);
                 b->used = false;
+                while (st->max_slot > 0 && !st->bufs[st->max_slot - 1].used) {
+                    st->max_slot--;
+                }
                 r = 0u;
             }
         }

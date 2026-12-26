@@ -119,6 +119,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeGetWeaponPanelRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeGetEscMenuRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeIsPointInEditField(sid: Long, gx: Int, gy: Int): Boolean
+    private external fun nativeIsLanActive(sid: Long): Boolean
+    private external fun nativeGetLanRttMs(sid: Long): Int
     private external fun nativeGetLastError(sid: Long): String?
     private external fun nativeRequestQuit(sid: Long)
     private external fun nativeQuitMatchToMenu(sid: Long)
@@ -148,6 +150,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var backCallback: OnBackInvokedCallback? = null
     private var exitDialog: AlertDialog? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var lanActive = false
+    private var lanRttMs = -1
     private var weaponPanelOpen = false
     private var escMenuOpen = false
     private var canSwitchWorm = false
@@ -228,6 +233,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val nowCanSwitch = nowInMatch && ((mask and STATE_CAN_SWITCH_WORM) != 0)
                 if (nowCanSwitch != canSwitchWorm) {
                     canSwitchWorm = nowCanSwitch
+                    syncQuickMenuState()
+                }
+                val nowLanActive = nativeIsLanActive(sessionId)
+                val nowLanRtt = if (nowLanActive) nativeGetLanRttMs(sessionId) else -1
+                if (nowLanActive != lanActive || nowLanRtt != lanRttMs) {
+                    lanActive = nowLanActive
+                    lanRttMs = nowLanRtt
                     syncQuickMenuState()
                 }
                 val nowWpOpen = nowInMatch && ((mask and STATE_WEAPON_PANEL_OPEN) != 0)
@@ -514,19 +526,36 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun acquireMulticastLock() {
         runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (multicastLock == null) {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                 multicastLock = wm?.createMulticastLock("wa_wifi_lan")?.apply {
                     setReferenceCounted(false)
                 }
             }
             if (multicastLock?.isHeld == false) multicastLock?.acquire()
+
+            // Hold low-latency Wi-Fi lock (disables 802.11 DTIM power-save jitter in LAN!)
+            if (wifiLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "WormsArmageddon:LowLatencyWifi")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) wifiLock?.acquire()
         }
     }
 
     private fun releaseMulticastLock() {
         runCatching {
             if (multicastLock?.isHeld == true) multicastLock?.release()
+        }
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
         }
     }
 
@@ -540,7 +569,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 touchControls = hudEnabled,
                 hideCursor = hideCursor,
                 fuseSeconds = currentFuse,
-                wifiIp = getLocalWifiIp()
+                wifiIp = getLocalWifiIp(),
+                lanActive = lanActive,
+                lanRttMs = lanRttMs
             )
         )
     }
@@ -1213,6 +1244,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         applyImmersiveFullscreen()
+        WaLanKeepAliveService.stop(this)
         acquireMulticastLock()
         syncQuickMenuState()
         if (nativeLoaded && gameStarted && sessionId != 0L) {
@@ -1225,12 +1257,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         super.onPause()
         stopPolling()
         cancelLongPress()
-        releaseMulticastLock()
         touchHud.releaseAllHeldKeys()
         releaseAllStickKeys()
         if (imeActive) {
             imeActive = false
             hideSoftKeyboard()
+        }
+        val keepLanAlive = nativeLoaded && gameStarted && sessionId != 0L && nativeIsLanActive(sessionId)
+        if (keepLanAlive) {
+            // Keep low-latency Wi-Fi + foreground service alive so Host/Client never drop on minimize
+            WaLanKeepAliveService.start(this)
+        } else {
+            releaseMulticastLock()
         }
         if (nativeLoaded && gameStarted && sessionId != 0L) {
             nativeSetPaused(sessionId, true)
@@ -1240,6 +1278,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         stopPolling()
         cancelLongPress()
+        WaLanKeepAliveService.stop(this)
         releaseMulticastLock()
         uiScope.cancel()
         exitDialog?.dismiss()

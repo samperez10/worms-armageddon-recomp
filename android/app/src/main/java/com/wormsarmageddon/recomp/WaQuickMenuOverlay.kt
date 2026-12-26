@@ -61,7 +61,9 @@ class WaQuickMenuOverlay(
         val touchControls: Boolean = true,
         val hideCursor: Boolean = true,
         val fuseSeconds: Int = 3,
-        val wifiIp: String? = null
+        val wifiIp: String? = null,
+        val lanActive: Boolean = false,
+        val lanRttMs: Int = -1
     )
 
     private object Tokens {
@@ -105,6 +107,7 @@ class WaQuickMenuOverlay(
     private val wifiIpRow: LinearLayout
     private val wifiIpValue: TextView
     private val wifiCopyBadge: TextView
+    private val lanPingBadge: TextView
     private val matchSection: LinearLayout
     private val switchWormRow: View
 
@@ -196,6 +199,14 @@ class WaQuickMenuOverlay(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
         }
+        lanPingBadge = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+            visibility = View.GONE
+        }
         val closeBtn = TextView(context).apply {
             text = "✕"
             contentDescription = "Close quick menu"
@@ -210,6 +221,9 @@ class WaQuickMenuOverlay(
             setOnClickListener { close() }
         }
         header.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(lanPingBadge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(8)
+        })
         header.addView(closeBtn, LinearLayout.LayoutParams(dp(34), dp(34)))
         list.addView(header)
 
@@ -545,6 +559,44 @@ class WaQuickMenuOverlay(
             wifiIpRow.contentDescription = "Copy Wi-Fi LAN IP $ip"
         } else {
             wifiIpRow.visibility = View.GONE
+        }
+
+        if (state.lanActive) {
+            lanPingBadge.visibility = View.VISIBLE
+            val rtt = state.lanRttMs
+            val pillBgColor: Int
+            val pillTextColor: Int
+            if (rtt >= 0) {
+                lanPingBadge.text = "LAN · ${rtt} ms"
+                lanPingBadge.contentDescription = "Wi-Fi LAN ping $rtt milliseconds"
+                when {
+                    rtt <= 20 -> {
+                        pillBgColor = 0x3322C55E
+                        pillTextColor = 0xFF86EFAC.toInt()
+                    }
+                    rtt <= 60 -> {
+                        pillBgColor = 0x33F59E0B
+                        pillTextColor = 0xFFFDE68A.toInt()
+                    }
+                    else -> {
+                        pillBgColor = 0x33EF4444
+                        pillTextColor = 0xFFFCA5A5.toInt()
+                    }
+                }
+            } else {
+                lanPingBadge.text = "LAN · LIVE"
+                lanPingBadge.contentDescription = "Wi-Fi LAN session active"
+                pillBgColor = 0x3338BDF8
+                pillTextColor = 0xFFBAE6FD.toInt()
+            }
+            lanPingBadge.setTextColor(pillTextColor)
+            lanPingBadge.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(8).toFloat()
+                setColor(pillBgColor)
+            }
+        } else {
+            lanPingBadge.visibility = View.GONE
         }
 
         matchSection.visibility = if (state.inMatch) View.VISIBLE else View.GONE

@@ -38,6 +38,7 @@ if(ANDROID_ABI)
         android/app/src/main/cpp/android_main.c
     )
     target_compile_definitions(wormsarmageddon PRIVATE WA_ENABLE_MINIAUDIO=1 WA_ANDROID_APP=1)
+    target_compile_options(wormsarmageddon PRIVATE -O3)
     target_include_directories(wormsarmageddon PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
