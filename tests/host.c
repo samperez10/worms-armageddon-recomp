@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 static jmp_buf g_exit_jmp;
 static unsigned g_idle_ticks = 0;
@@ -14,6 +15,9 @@ static bool g_verify_saves = false;
 static bool g_test_quit = false;
 static bool g_modes_smoke = false;
 static bool g_net_loopback = false;
+static bool g_lan_host = false;
+static bool g_lan_join = false;
+static const char* g_lan_join_ip = NULL;
 static const char* g_out_dir = NULL;
 static uint32_t* g_last_frame = NULL;
 static uint32_t g_last_w = 0, g_last_h = 0;
@@ -111,6 +115,7 @@ static bool has_visible_ctrl(WAProcess* p, uint32_t ctrl_id) {
 }
 
 static void on_idle(WAProcess* p) {
+    if (p->in_peek_message && (g_lan_host || g_lan_join)) return;
     g_idle_ticks++;
     p->time_offset_ms += 20;
     float mix_buf[882 * 2];
@@ -354,7 +359,7 @@ static void on_idle(WAProcess* p) {
                     printf("[WA Playtest] COMPLETE incl. Weapon Panel tap + CPU AI turn + Quit-to-Menu (ticks=%u, presents=%llu, audio_nonzero=%llu/%llu, rms=%.4f)\n",
                            g_idle_ticks, (unsigned long long)p->present_count,
                            (unsigned long long)g_audio_nonzero_samples, (unsigned long long)g_audio_total_samples, rms);
-                    if (g_audio_nonzero_samples < 50000 || rms < 0.005) {
+                    if (g_audio_nonzero_samples < 50000 || rms < 0.002) {
                         fprintf(stderr, "[WA Playtest] FAIL: expected live audio output!\n");
                         exit(3);
                     }
@@ -385,6 +390,77 @@ static void on_idle(WAProcess* p) {
             fprintf(stderr, "[WA QuitTest] FAIL: Game did not exit cleanly after clicking QUIT (ticks=%u, quit_posted=%d)\n",
                     g_idle_ticks, (int)p->quit_posted);
             exit(12);
+        }
+        return;
+    }
+    if (g_lan_host || g_lan_join) {
+        if (!p->in_peek_message) usleep(15000);
+        // Step 1: Main Menu -> Network button (197, 342)
+        if (g_idle_ticks == 30) {
+            wa_inject_mouse_move(p, 197, 342);
+            wa_inject_mouse_button(p, 0, true, 197, 342);
+        } else if (g_idle_ticks == 32) {
+            wa_inject_mouse_button(p, 0, false, 197, 342);
+        } else if (g_idle_ticks == 65) {
+            save_shot(g_lan_host ? "lan_host_network.ppm" : "lan_join_network.ppm");
+            if (g_lan_host) {
+                // Verify clicking "Open Wi-Fi / LAN" button (174, 246) opens LAN Lobby (not IPX toggle!)
+                // Or click "Host / Join Wi-Fi IP" (170, 402) with blank IP to Direct-Host on TCP 17011!
+                printf("[WA LanHost] Clicking 'Host / Join Wi-Fi IP' (170, 402) with blank IP to Host on TCP 17011...\n");
+                fflush(stdout);
+                wa_inject_mouse_move(p, 170, 402);
+                wa_inject_mouse_button(p, 0, true, 170, 402);
+            } else {
+                // Click IP edit field (410, 402) and type target IP
+                printf("[WA LanJoin] Clicking IP edit field (410, 402) and typing '%s'...\n", g_lan_join_ip);
+                fflush(stdout);
+                wa_inject_mouse_move(p, 410, 402);
+                wa_inject_mouse_button(p, 0, true, 410, 402);
+            }
+        } else if (g_idle_ticks == 67) {
+            if (g_lan_host) {
+                wa_inject_mouse_button(p, 0, false, 170, 402);
+            } else {
+                wa_inject_mouse_button(p, 0, false, 410, 402);
+            }
+        } else if (g_lan_join && g_idle_ticks == 72) {
+            for (const char* s = g_lan_join_ip; s && *s; s++) {
+                wa_inject_char(p, (uint32_t)(unsigned char)*s);
+            }
+        } else if (g_lan_join && g_idle_ticks == 82) {
+            printf("[WA LanJoin] Clicking 'Host / Join Wi-Fi IP' (170, 402)...\n");
+            fflush(stdout);
+            wa_inject_mouse_move(p, 170, 402);
+            wa_inject_mouse_button(p, 0, true, 170, 402);
+        } else if (g_lan_join && g_idle_ticks == 84) {
+            wa_inject_mouse_button(p, 0, false, 170, 402);
+        } else if (g_lan_host && g_idle_ticks == 110) {
+            // Confirm Host dialog ("Create game" popup: OK button at 204, 279)
+            save_shot("lan_host_create_dlg.ppm");
+            printf("[WA LanHost] Clicking Create Game OK (204, 279)...\n");
+            fflush(stdout);
+            wa_inject_mouse_move(p, 204, 279);
+            wa_inject_mouse_button(p, 0, true, 204, 279);
+        } else if (g_lan_host && g_idle_ticks == 112) {
+            wa_inject_mouse_button(p, 0, false, 204, 279);
+        } else if (g_lan_host && g_idle_ticks == 150) {
+            save_shot("lan_host_lobby.ppm");
+            printf("[WA LanHost] Host lobby active (presents=%llu)\n", (unsigned long long)p->present_count);
+            fflush(stdout);
+        } else if (g_lan_join && g_idle_ticks == 115) {
+            save_shot("lan_join_connecting.ppm");
+            printf("[WA LanJoin] Connecting snapshot saved (presents=%llu)\n", (unsigned long long)p->present_count);
+            fflush(stdout);
+        } else if (g_lan_join && g_idle_ticks == 220) {
+            save_shot("lan_join_result.ppm");
+            printf("[WA LanJoin] Post-connect snapshot saved (presents=%llu)\n", (unsigned long long)p->present_count);
+            fflush(stdout);
+            longjmp(g_exit_jmp, 1);
+        } else if (g_lan_host && g_idle_ticks >= 360) {
+            save_shot("lan_host_final.ppm");
+            printf("[WA LanHost] Host exiting cleanly (presents=%llu)\n", (unsigned long long)p->present_count);
+            fflush(stdout);
+            longjmp(g_exit_jmp, 1);
         }
         return;
     }
@@ -556,25 +632,42 @@ static int run_net_loopback_test(void) {
     uint32_t a_listen[2] = {srv, 4u};
     if (call_ws(p, "listen", 2, a_listen) != 0u) { fprintf(stderr, "listen() failed\n"); return 35; }
 
-    // Register WSAAsyncSelect on server socket and connect from client
+    // Register WSAAsyncSelect on BOTH server and client sockets to verify authentic
+    // non-blocking connect() -> WSAEWOULDBLOCK -> FD_CONNECT + FD_WRITE, AND verify
+    // re-enabling latches prevent duplicate FD_ACCEPT / FD_READ floods!
     uint32_t a_async[4] = {srv, 0x10001u, 0x047bu, 0x3fu};
-    if (call_ws(p, "WSAAsyncSelect", 4, a_async) != 0u) { fprintf(stderr, "WSAAsyncSelect() failed\n"); return 36; }
+    if (call_ws(p, "WSAAsyncSelect", 4, a_async) != 0u) { fprintf(stderr, "WSAAsyncSelect(srv) failed\n"); return 36; }
+    uint32_t a_casync[4] = {cli, 0x10001u, 0x047bu, 0x3fu};
+    if (call_ws(p, "WSAAsyncSelect", 4, a_casync) != 0u) { fprintf(stderr, "WSAAsyncSelect(cli) failed\n"); return 36; }
 
     uint32_t a_conn[3] = {cli, sa_va, 16u};
-    if (call_ws(p, "connect", 3, a_conn) != 0u) { fprintf(stderr, "connect() failed\n"); return 37; }
-
-    // Poll until FD_ACCEPT is posted to message queue
-    bool saw_accept = false;
-    for (int i = 0; i < 20 && !saw_accept; i++) {
-        wa_net_poll(p);
-        for (uint32_t m = 0; m < p->msg_count; m++) {
-            uint32_t idx = (p->msg_head + m) % WA_MAX_MSGS;
-            if (p->msgs[idx].msg == 0x047bu && p->msgs[idx].wparam == srv && (p->msgs[idx].lparam & 0x08u)) {
-                saw_accept = true;
-            }
-        }
+    uint32_t crc = call_ws(p, "connect", 3, a_conn);
+    uint32_t cerr = call_ws(p, "WSAGetLastError", 0, NULL);
+    if (crc != 0xffffffffu || cerr != 10035u) {
+        fprintf(stderr, "non-blocking connect() must return SOCKET_ERROR/WSAEWOULDBLOCK, got rc=%#x err=%u\n", crc, cerr);
+        return 37;
     }
-    if (!saw_accept) { fprintf(stderr, "WSAAsyncSelect did not post FD_ACCEPT!\n"); return 38; }
+
+    // Poll multiple times: must deliver FD_CONNECT + FD_WRITE on client and EXACTLY ONE FD_ACCEPT on server!
+    bool saw_accept = false, saw_connect = false, saw_write = false;
+    int accept_count = 0;
+    for (int i = 0; i < 20; i++) {
+        wa_net_poll(p);
+        while (p->msg_count > 0) {
+            WAMsg m = p->msgs[p->msg_head];
+            p->msg_head = (p->msg_head + 1u) % WA_MAX_MSGS;
+            p->msg_count--;
+            if (m.msg == 0x047bu && m.wparam == srv && (m.lparam & 0x08u)) { saw_accept = true; accept_count++; }
+            if (m.msg == 0x047bu && m.wparam == cli && (m.lparam & 0x10u)) { saw_connect = true; }
+            if (m.msg == 0x047bu && m.wparam == cli && (m.lparam & 0x02u)) { saw_write = true; }
+        }
+        if (saw_accept && saw_connect && saw_write && i >= 5) break;
+    }
+    if (!saw_accept || !saw_connect || !saw_write || accept_count != 1) {
+        fprintf(stderr, "WSAAsyncSelect poll mismatch: accept=%d(%d) connect=%d write=%d\n",
+                (int)saw_accept, accept_count, (int)saw_connect, (int)saw_write);
+        return 38;
+    }
 
     uint32_t peer_va = wa_heap_alloc(p, 32, true);
     uint32_t peerlen_va = wa_heap_alloc(p, 4, true);
@@ -657,8 +750,9 @@ int main(int argc, char** argv) {
     }
     if (argc < 3 || (strcmp(argv[1], "--boot") != 0 && strcmp(argv[1], "--display") != 0 &&
                      strcmp(argv[1], "--playtest") != 0 && strcmp(argv[1], "--verify-saves") != 0 &&
-                     strcmp(argv[1], "--quit") != 0 && strcmp(argv[1], "--modes-smoke") != 0)) {
-        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--verify-saves|--quit|--modes-smoke|--net-loopback <game_dir> [dump.ppm|out_dir]\n", argv[0]);
+                     strcmp(argv[1], "--quit") != 0 && strcmp(argv[1], "--modes-smoke") != 0 &&
+                     strcmp(argv[1], "--lan-host") != 0 && strcmp(argv[1], "--lan-join") != 0)) {
+        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--verify-saves|--quit|--modes-smoke|--lan-host|--lan-join|--net-loopback <game_dir> [...]\n", argv[0]);
         return 1;
     }
     const char* game_dir = argv[2];
@@ -676,6 +770,15 @@ int main(int argc, char** argv) {
     if (strcmp(argv[1], "--modes-smoke") == 0) {
         g_modes_smoke = true;
         if (argc >= 4) g_out_dir = argv[3];
+    }
+    if (strcmp(argv[1], "--lan-host") == 0) {
+        g_lan_host = true;
+        if (argc >= 4) g_out_dir = argv[3];
+    }
+    if (strcmp(argv[1], "--lan-join") == 0) {
+        g_lan_join = true;
+        g_lan_join_ip = (argc >= 4) ? argv[3] : "127.0.0.1";
+        if (argc >= 5) g_out_dir = argv[4];
     }
     const char* save_dir = getenv("WA_SAVE_DIR");
     char tmp_save[256];

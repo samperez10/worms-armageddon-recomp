@@ -77,10 +77,11 @@ static void destroy_window_recursive(WAProcess* p, uint32_t hwnd);
 
 static const char* maybe_relabel_wifi_text(const char* s) {
     if (!s) return "";
-    if (!strcasecmp(s, "TCP/IP") || !strcasecmp(s, "IPX/SPX") || !strcasecmp(s, "Local network")) return "Wi-Fi / LAN";
-    if (!strcasecmp(s, "Direct TCP/IP")) return "Join by Wi-Fi IP";
+    if (!strcasecmp(s, "TCP/IP") || !strcasecmp(s, "IPX/SPX")) return "Open Wi-Fi / LAN";
+    if (!strcasecmp(s, "Local network")) return "Wi-Fi / LAN";
+    if (!strcasecmp(s, "Direct TCP/IP")) return "Host / Join Wi-Fi IP";
     if (!strcasecmp(s, "Local area network game") || !strcasecmp(s, "LOCAL NETWORK")) return "Wi-Fi / LAN Game";
-    if (strcasestr(s, "IPX/SPX and TCP/IP")) return "Wi-Fi / LAN multiplayer protocol.";
+    if (strcasestr(s, "IPX/SPX and TCP/IP")) return "Tap to open the Wi-Fi / LAN lobby (TCP/IP).";
     if (strcasestr(s, "local area network")) return "Tap to host or join a Wi-Fi / LAN game.";
     if (strcasestr(s, "for TCP/IP play") || strcasestr(s, "for IPX/SPX play")) return "Unable to initialise Wi-Fi / LAN network!";
     if (strcasestr(s, "TCP Protocol Detected")) return "Wi-Fi / LAN Ready";
@@ -104,6 +105,10 @@ static void mark_window_and_parent_dirty(WAProcess* p, WAWindow* w, bool also_ma
 static void send_set_window_text(WAProcess* p, WAWindow* w, uint32_t str_va) {
     if (!w) return;
     const char* raw = str_va ? (const char*)(p->cpu.mem + str_va) : "";
+    // Android does not support IPX/SPX; always keep WA's LAN protocol global locked to TCP/IP (1).
+    if (!strcasecmp(raw, "IPX/SPX")) {
+        mem_wr32(p->cpu.mem, 0x007c0d58u, 1u);
+    }
     const char* mapped = maybe_relabel_wifi_text(raw);
     snprintf(w->text, sizeof(w->text), "%s", mapped);
     if (mapped != raw) {
@@ -131,7 +136,11 @@ static uint32_t def_window_proc(WAProcess* p, uint32_t hwnd, uint32_t msg, uint3
     case 0x0014u: return 1u; // WM_ERASEBKGND
     case 0x000cu: // WM_SETTEXT
         if (w && lp) {
-            const char* mapped = maybe_relabel_wifi_text((const char*)(p->cpu.mem + lp));
+            const char* raw = (const char*)(p->cpu.mem + lp);
+            if (!strcasecmp(raw, "IPX/SPX")) {
+                mem_wr32(p->cpu.mem, 0x007c0d58u, 1u);
+            }
+            const char* mapped = maybe_relabel_wifi_text(raw);
             snprintf(w->text, sizeof(w->text), "%s", mapped);
             w->needs_paint = true;
         }
@@ -992,6 +1001,35 @@ void wa_inject_mouse_button(WAProcess* p, int button, bool down, int32_t x, int3
     p->key_state[(button == 0) ? 0x01 : 0x02] = down ? 0x80 : 0x00;
     uint32_t target = hit_test_window(p, x, y);
     if (!target) return;
+    // The Network screen button below the two-PC icon originally toggled TCP/IP <-> IPX/SPX.
+    // On Android (TCP/IP only), keep [0x007c0d58]=1 and route clicks on "Open Wi-Fi / LAN"
+    // straight to the two-PC LAN Lobby button directly above it so users never break Wi-Fi!
+    {
+        WAWindow* tw = find_win(p, target);
+        if (tw && tw->ctrl_kind == WA_CTRL_BUTTON && !strcasecmp(tw->text, "Open Wi-Fi / LAN")) {
+            mem_wr32(p->cpu.mem, 0x007c0d58u, 1u);
+            WAWindow* lan_icon = NULL;
+            for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+                WAWindow* ch = &p->windows[i];
+                if (!ch->used || ch->parent != tw->parent || !ch->visible || !ch->enabled) continue;
+                if (ch->hwnd == tw->hwnd || ch->ctrl_kind != WA_CTRL_BUTTON) continue;
+                if (ch->w >= 160 && ch->h >= 80 && ch->y < tw->y &&
+                    ch->x < tw->x + tw->w && ch->x + ch->w > tw->x) {
+                    lan_icon = ch;
+                    break;
+                }
+            }
+            if (lan_icon) {
+                target = lan_icon->hwnd;
+                int32_t lox = 0, loy = 0;
+                wa_ui_get_window_origin(p, lan_icon->hwnd, &lox, &loy);
+                x = lox + lan_icon->w / 2;
+                y = loy + lan_icon->h / 2;
+            } else {
+                return;
+            }
+        }
+    }
     // Open IME when user taps an editable EDIT control (including subclassed
     // CEdit boxes), and blur/dismiss IME when tapping outside a focused EDIT.
     if (down && button == 0) {
@@ -1482,8 +1520,18 @@ bool wa_user32_call(WAProcess* p, const char* name) {
         uint32_t lp = wa_arg(c, 0);
         uint32_t remove_flag = is_peek ? wa_arg(c, 4) : 1u;
         tick_timers_and_paint(p);
-        if (p->msg_count == 0 && p->on_idle) p->on_idle(p);
-        if (p->msg_count == 0) tick_timers_and_paint(p);
+        if (p->msg_count == 0 && p->on_idle) {
+            if (is_peek) {
+                // Drain host input without sleeping or re-ticking timers, so MFC's
+                // RunModalLoop sees PeekMessageA()==0 and runs ShowWindow/OnIdle!
+                p->in_peek_message = true;
+                p->on_idle(p);
+                p->in_peek_message = false;
+            } else {
+                p->on_idle(p);
+                if (p->msg_count == 0) tick_timers_and_paint(p);
+            }
+        }
         if (p->msg_count == 0) {
             if (is_peek) { wa_ret(c, 5, 0u); return true; }
             wa_post_msg(p, p->main_hwnd, 0x0012u, 0, 0); // safety quit if no idle producer
@@ -1622,9 +1670,17 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     }
     if (!strcmp(name, "ShowWindow")) {
         WAWindow* w = find_win(p, wa_arg(c, 0));
+        uint32_t cmd = wa_arg(c, 1);
+        uint32_t prev = (w && w->visible) ? 1u : 0u;
         if (w) {
             bool was_vis = w->visible;
-            w->visible = (wa_arg(c, 1) != 0);
+            bool new_vis = (cmd != 0u);
+            w->visible = new_vis;
+            if (new_vis) w->style |= 0x10000000u;
+            else w->style &= ~0x10000000u;
+            if (new_vis != was_vis) {
+                wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0018u, new_vis ? 1u : 0u, 0u); // WM_SHOWWINDOW
+            }
             if (w->visible) {
                 mark_window_and_parent_dirty(p, w, false);
             } else if (was_vis) {
@@ -1633,7 +1689,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
                 mark_window_and_parent_dirty(p, w, true);
             }
         }
-        wa_ret(c, 2, 1u);
+        wa_ret(c, 2, prev);
         return true;
     }
     if (!strcmp(name, "UpdateWindow")) {
@@ -1693,8 +1749,11 @@ bool wa_user32_call(WAProcess* p, const char* name) {
                 int32_t nw = (int32_t)wa_arg(c, 4), nh = (int32_t)wa_arg(c, 5);
                 if (nw != w->w || nh != w->h) { w->w = nw; w->h = nh; sized = true; }
             }
-            if (flags & 0x40u) { if (!w->visible) vis_changed = true; w->visible = true; }
-            if (flags & 0x80u) { if (w->visible) vis_changed = true; w->visible = false; }
+            if (flags & 0x40u) { if (!w->visible) vis_changed = true; w->visible = true; w->style |= 0x10000000u; }
+            if (flags & 0x80u) { if (w->visible) vis_changed = true; w->visible = false; w->style &= ~0x10000000u; }
+            if (vis_changed) {
+                wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0018u, w->visible ? 1u : 0u, 0u); // WM_SHOWWINDOW
+            }
             if (moved) {
                 uint32_t lp = ((uint32_t)(w->y & 0xffff) << 16) | (uint32_t)(w->x & 0xffff);
                 wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0003u, 0u, lp); // WM_MOVE
@@ -1735,6 +1794,8 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     }
     if (!strcmp(name, "SetCursor")) { wa_ret(c, 1, 0x91000001u); return true; }
     if (!strcmp(name, "ShowCursor")) { wa_ret(c, 1, 0u); return true; }
+    if (!strcmp(name, "FlashWindowEx")) { wa_ret(c, 1, 1u); return true; }
+    if (!strcmp(name, "FlashWindow")) { wa_ret(c, 2, 1u); return true; }
     if (!strcmp(name, "SetWindowsHookExA")) {
         uint32_t id_hook = wa_arg(c, 0), lpfn = wa_arg(c, 1);
         if (id_hook == 5u) { // WH_CBT

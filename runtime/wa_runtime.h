@@ -316,6 +316,7 @@ typedef struct WAProcess {
     bool ime_visible;
     bool in_match;
     bool hide_cursor;
+    bool in_peek_message;
     uint32_t resume_str_va;
     uint32_t active_cam_mgr;
     uint32_t active_turn_mgr;

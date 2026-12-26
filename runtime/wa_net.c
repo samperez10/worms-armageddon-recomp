@@ -18,6 +18,13 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#ifdef WA_ANDROID_APP
+#include <android/log.h>
+#define WA_NET_LOG(fmt, ...) __android_log_print(ANDROID_LOG_INFO, "WA_NET", fmt, ##__VA_ARGS__)
+#else
+#define WA_NET_LOG(fmt, ...) do { fprintf(stderr, "[WA_NET] " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while (0)
+#endif
+
 // Real POSIX BSD socket Winsock2 bridge for Worms Armageddon Wi-Fi / LAN multiplayer!
 // Supports TCP/UDP, LAN UDP discovery broadcasts, Direct TCP/IP (port 17011),
 // non-blocking WSAAsyncSelect polled inside tick_timers_and_paint(), and WSAAccept.
@@ -43,6 +50,8 @@ typedef struct {
     bool connected;
     bool eof_sent;
     bool write_ready_pending;
+    bool accept_notified;
+    bool read_notified;
     uint32_t async_hwnd;
     uint32_t async_msg;
     uint32_t async_mask;
@@ -178,6 +187,10 @@ static uint32_t find_local_wifi_ipv4(void) {
     return htonl(INADDR_LOOPBACK);
 }
 
+uint32_t wa_net_get_local_ipv4(void) {
+    return find_local_wifi_ipv4();
+}
+
 static uint32_t find_wifi_broadcast_ipv4(void) {
     struct ifaddrs* ifa = NULL;
     uint32_t fallback = 0u;
@@ -245,9 +258,12 @@ void wa_net_poll(WAProcess* p) {
         if (s->connecting) {
             ev |= POLLOUT;
         } else if (s->listening) {
-            if (s->async_mask & WA_FD_ACCEPT) ev |= POLLIN;
-        } else {
-            if (s->async_mask & (WA_FD_READ | WA_FD_CLOSE)) ev |= POLLIN;
+            if ((s->async_mask & WA_FD_ACCEPT) && !s->accept_notified) ev |= POLLIN;
+        } else if (s->type == SOCK_DGRAM || s->connected) {
+            if (((s->async_mask & WA_FD_READ) && !s->read_notified) ||
+                ((s->async_mask & WA_FD_CLOSE) && !s->eof_sent)) {
+                ev |= POLLIN;
+            }
             if ((s->async_mask & WA_FD_WRITE) && s->write_ready_pending) ev |= POLLOUT;
         }
         if (ev) {
@@ -274,6 +290,7 @@ void wa_net_poll(WAProcess* p) {
             getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &so_err, &slen);
             s->connecting = false;
             s->connected = (so_err == 0);
+            WA_NET_LOG("FD_CONNECT h=%#x so_err=%d (wsa=%u)", h, so_err, errno_to_wsa(so_err));
             if (s->async_mask & WA_FD_CONNECT) {
                 uint32_t werr = errno_to_wsa(so_err);
                 wa_post_msg(p, s->async_hwnd, s->async_msg, h, (werr << 16) | WA_FD_CONNECT);
@@ -286,7 +303,9 @@ void wa_net_poll(WAProcess* p) {
         }
 
         if (s->listening) {
-            if ((rev & POLLIN) && (s->async_mask & WA_FD_ACCEPT)) {
+            if ((rev & POLLIN) && (s->async_mask & WA_FD_ACCEPT) && !s->accept_notified) {
+                s->accept_notified = true;
+                WA_NET_LOG("FD_ACCEPT h=%#x", h);
                 wa_post_msg(p, s->async_hwnd, s->async_msg, h, WA_FD_ACCEPT);
             }
             continue;
@@ -302,18 +321,21 @@ void wa_net_poll(WAProcess* p) {
                 char peek_b = 0;
                 ssize_t pr = recv(s->fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
                 if (pr > 0) {
-                    if (s->async_mask & WA_FD_READ) {
+                    if ((s->async_mask & WA_FD_READ) && !s->read_notified) {
+                        s->read_notified = true;
                         wa_post_msg(p, s->async_hwnd, s->async_msg, h, WA_FD_READ);
                     }
                 } else if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     if (!s->eof_sent && (s->async_mask & WA_FD_CLOSE)) {
                         s->eof_sent = true;
                         uint32_t werr = (pr < 0) ? errno_to_wsa(errno) : 0u;
+                        WA_NET_LOG("FD_CLOSE h=%#x pr=%zd werr=%u", h, pr, werr);
                         wa_post_msg(p, s->async_hwnd, s->async_msg, h, (werr << 16) | WA_FD_CLOSE);
                     }
                 }
             } else {
-                if ((rev & POLLIN) && (s->async_mask & WA_FD_READ)) {
+                if ((rev & POLLIN) && (s->async_mask & WA_FD_READ) && !s->read_notified) {
+                    s->read_notified = true;
                     wa_post_msg(p, s->async_hwnd, s->async_msg, h, WA_FD_READ);
                 }
             }
@@ -506,10 +528,14 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 3, 0xffffffffu); return true; }
             struct sockaddr_in sa;
             read_guest_sockaddr_in(c->mem, addr_va, &sa);
+            char ipbuf[32] = {0};
+            inet_ntop(AF_INET, &sa.sin_addr, ipbuf, sizeof(ipbuf));
             if (bind(s->fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
+                WA_NET_LOG("bind h=%#x %s:%u FAILED errno=%d (wsa=%u)", wa_arg(c, 0), ipbuf, ntohs(sa.sin_port), errno, st->wsa_last_error);
                 wa_ret(c, 3, 0xffffffffu);
             } else {
+                WA_NET_LOG("bind h=%#x %s:%u OK (type=%d)", wa_arg(c, 0), ipbuf, ntohs(sa.sin_port), s->type);
                 st->wsa_last_error = 0u;
                 wa_ret(c, 3, 0u);
             }
@@ -521,9 +547,12 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 2, 0xffffffffu); return true; }
             if (listen(s->fd, backlog > 0 ? backlog : 8) < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
+                WA_NET_LOG("listen h=%#x FAILED errno=%d", wa_arg(c, 0), errno);
                 wa_ret(c, 2, 0xffffffffu);
             } else {
                 s->listening = true;
+                s->accept_notified = false;
+                WA_NET_LOG("listen h=%#x OK", wa_arg(c, 0));
                 st->wsa_last_error = 0u;
                 wa_ret(c, 2, 0u);
             }
@@ -533,6 +562,7 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             WASocket* s = get_sock(st, wa_arg(c, 0));
             uint32_t addr_va = wa_arg(c, 1), addrlen_va = wa_arg(c, 2);
             if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 3, WA_INVALID_SOCKET); return true; }
+            s->accept_notified = false;
             struct sockaddr_in sa;
             socklen_t slen = sizeof(sa);
             int cfd = accept(s->fd, (struct sockaddr*)&sa, &slen);
@@ -558,6 +588,9 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
                 ns->async_mask = s->async_mask;
                 ns->write_ready_pending = ((ns->async_mask & WA_FD_WRITE) != 0u);
             }
+            char ipbuf[32] = {0};
+            inet_ntop(AF_INET, &sa.sin_addr, ipbuf, sizeof(ipbuf));
+            WA_NET_LOG("accept h=%#x -> nh=%#x from %s:%u", wa_arg(c, 0), nh, ipbuf, ntohs(sa.sin_port));
             write_guest_sockaddr_in(c->mem, addr_va, addrlen_va, &sa);
             st->wsa_last_error = 0u;
             wa_ret(c, 3, nh);
@@ -568,6 +601,7 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             uint32_t addr_va = wa_arg(c, 1), addrlen_va = wa_arg(c, 2);
             uint32_t cond_va = wa_arg(c, 3), cb_data = wa_arg(c, 4);
             if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 5, WA_INVALID_SOCKET); return true; }
+            s->accept_notified = false;
             struct sockaddr_in sa;
             socklen_t slen = sizeof(sa);
             int cfd = accept(s->fd, (struct sockaddr*)&sa, &slen);
@@ -615,6 +649,9 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
                 ns->async_mask = s->async_mask;
                 ns->write_ready_pending = ((ns->async_mask & WA_FD_WRITE) != 0u);
             }
+            char ipbuf[32] = {0};
+            inet_ntop(AF_INET, &sa.sin_addr, ipbuf, sizeof(ipbuf));
+            WA_NET_LOG("WSAAccept h=%#x -> nh=%#x from %s:%u", wa_arg(c, 0), nh, ipbuf, ntohs(sa.sin_port));
             write_guest_sockaddr_in(c->mem, addr_va, addrlen_va, &sa);
             st->wsa_last_error = 0u;
             wa_ret(c, 5, nh);
@@ -626,24 +663,36 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 3, 0xffffffffu); return true; }
             struct sockaddr_in sa;
             read_guest_sockaddr_in(c->mem, addr_va, &sa);
+            char ipbuf[32] = {0};
+            inet_ntop(AF_INET, &sa.sin_addr, ipbuf, sizeof(ipbuf));
             int rc = connect(s->fd, (struct sockaddr*)&sa, sizeof(sa));
             if (rc == 0) {
-                s->connecting = false;
-                s->connected = true;
-                if (s->async_hwnd && (s->async_mask & WA_FD_CONNECT)) {
-                    wa_post_msg(p, s->async_hwnd, s->async_msg, wa_arg(c, 0), WA_FD_CONNECT);
+                if (s->nonblock) {
+                    // Authentic Winsock2 semantics: WA's sub_58d3d0 requires non-blocking
+                    // connect() to return SOCKET_ERROR with WSAEWOULDBLOCK (10035) so it
+                    // sets [sock+0xb8]=2 and completes on FD_CONNECT. On Linux/Android,
+                    // loopback or fast Wi-Fi can complete immediately (rc==0); defer to
+                    // wa_net_poll() so FD_CONNECT + FD_WRITE fire on the next tick.
+                    s->connecting = true;
+                    s->connected = false;
+                    WA_NET_LOG("connect h=%#x -> %s:%u immediate (deferring as WSAEWOULDBLOCK)", wa_arg(c, 0), ipbuf, ntohs(sa.sin_port));
+                    st->wsa_last_error = 10035u;
+                    wa_ret(c, 3, 0xffffffffu);
+                } else {
+                    s->connecting = false;
+                    s->connected = true;
+                    WA_NET_LOG("connect h=%#x -> %s:%u OK (blocking)", wa_arg(c, 0), ipbuf, ntohs(sa.sin_port));
+                    st->wsa_last_error = 0u;
+                    wa_ret(c, 3, 0u);
                 }
-                if (s->async_hwnd && (s->async_mask & WA_FD_WRITE)) {
-                    wa_post_msg(p, s->async_hwnd, s->async_msg, wa_arg(c, 0), WA_FD_WRITE);
-                }
-                st->wsa_last_error = 0u;
-                wa_ret(c, 3, 0u);
             } else if (errno == EINPROGRESS || errno == EAGAIN) {
                 s->connecting = true;
+                WA_NET_LOG("connect h=%#x -> %s:%u INPROGRESS", wa_arg(c, 0), ipbuf, ntohs(sa.sin_port));
                 st->wsa_last_error = 10035u; // WSAEWOULDBLOCK
                 wa_ret(c, 3, 0xffffffffu);
             } else {
                 st->wsa_last_error = errno_to_wsa(errno);
+                WA_NET_LOG("connect h=%#x -> %s:%u FAILED errno=%d (wsa=%u)", wa_arg(c, 0), ipbuf, ntohs(sa.sin_port), errno, st->wsa_last_error);
                 wa_ret(c, 3, 0xffffffffu);
             }
             return true;
@@ -745,6 +794,8 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             s->async_hwnd = hwnd;
             s->async_msg = wmsg;
             s->async_mask = lev;
+            s->accept_notified = false;
+            s->read_notified = false;
             if (lev != 0u) {
                 s->nonblock = true;
                 set_fd_nonblock(s->fd, true);
@@ -774,6 +825,7 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             uint32_t buf_va = wa_arg(c, 1), len = wa_arg(c, 2), flags = wa_arg(c, 3);
             if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 4, 0xffffffffu); return true; }
             int pflags = (flags & 2u) ? MSG_PEEK : 0;
+            if (!(flags & 2u)) s->read_notified = false;
             ssize_t r = recv(s->fd, c->mem + buf_va, len, pflags);
             if (r < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
@@ -815,6 +867,7 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             WASocket* s = get_sock(st, wa_arg(c, 0));
             uint32_t buf_va = wa_arg(c, 1), len = wa_arg(c, 2), from_va = wa_arg(c, 4), fromlen_va = wa_arg(c, 5);
             if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 6, 0xffffffffu); return true; }
+            s->read_notified = false;
             struct sockaddr_in sa;
             socklen_t slen = sizeof(sa);
             ssize_t r = recvfrom(s->fd, c->mem + buf_va, len, 0, (struct sockaddr*)&sa, &slen);

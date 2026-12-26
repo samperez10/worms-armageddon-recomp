@@ -636,10 +636,31 @@ bool wa_advapi32_call(WAProcess* p, const char* name) {
     if (!strcmp(name, "RegEnumKeyA")) { wa_ret(c, 4, 259u); return true; } // ERROR_NO_MORE_ITEMS
     if (!strcmp(name, "RegEnumKeyExA")) { wa_ret(c, 8, 259u); return true; }
     if (!strcmp(name, "GetUserNameA")) {
+        extern uint32_t wa_net_get_local_ipv4(void);
         uint32_t buf = wa_arg(c, 0), len_va = wa_arg(c, 1);
         if (buf && len_va) {
-            strcpy((char*)(c->mem + buf), "Player");
-            mem_wr32(c->mem, len_va, 7u);
+            const char* env_name = getenv("WA_PLAYER_NAME");
+            char uname[20];
+            if (env_name && env_name[0]) {
+                snprintf(uname, sizeof(uname), "%.15s", env_name);
+            } else {
+                uint32_t ip_net = wa_net_get_local_ipv4();
+                uint8_t b0 = (uint8_t)(ip_net & 0xffu);
+                uint8_t b3 = (uint8_t)((ip_net >> 24) & 0xffu);
+                if (b0 != 127u && b3 != 0u) {
+                    snprintf(uname, sizeof(uname), "Worm%u", (unsigned)b3);
+                } else {
+                    snprintf(uname, sizeof(uname), "Worm%u", (unsigned)(100u + ((unsigned)getpid() % 900u)));
+                }
+            }
+            uint32_t cap = mem_rd32(c->mem, len_va);
+            uint32_t n = (uint32_t)strlen(uname);
+            if (cap > 0u) {
+                if (n >= cap) n = cap - 1u;
+                memcpy(c->mem + buf, uname, n);
+                mem_wr8(c->mem, buf + n, 0u);
+            }
+            mem_wr32(c->mem, len_va, n + 1u);
         }
         wa_ret(c, 2, 1u);
         return true;

@@ -70,6 +70,7 @@ jobs:
           unzip -t "$apk" lib/arm64-v8a/libwormsarmageddon.so
           unzip -t "$apk" assets/wa/exe/image.bin
           unzip -t "$apk" assets/wa/dir_index.txt
+          "$tools/aapt2" dump resources "$apk" | grep -E "mipmap/ic_wa_(bg|fg)"
           python3 - "$apk" <<'PY'
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:

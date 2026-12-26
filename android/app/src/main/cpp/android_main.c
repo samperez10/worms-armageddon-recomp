@@ -347,8 +347,10 @@ static void on_game_idle(WAProcess* p) {
     }
     p->audio_paused = false;
 
-    // Adaptive sleep: zero latency after input or active frame; cool low-CPU sleep when idle on menus
-    if (handled == 0) {
+    // Adaptive sleep: never sleep inside PeekMessageA (so modal loops like the
+    // Connecting dialog reach OnIdle/ShowWindow immediately instead of starving on
+    // 10ms timers). Sleep() and GetMessageA still pace CPU smoothly.
+    if (handled == 0 && !p->in_peek_message) {
         if (s->presented_since_idle) {
             s->presented_since_idle = false;
             usleep(s->in_match ? 1000 : 2500);

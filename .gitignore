@@ -7,6 +7,8 @@ signing/
 *.tar
 *.tar.gz
 *.png
+!android/app/src/main/res/mipmap-*/ic_*.png
+!docs/screenshots/*.png
 *.wav
 *.flac
 *.exe
