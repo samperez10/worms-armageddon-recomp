@@ -39,7 +39,7 @@ jobs:
           mkdir -p inputs/wa
           gh release download assets-wa -p wa-assets.tar.gz
           tar -xzf wa-assets.tar.gz -C inputs/wa
-          python3 tools/wa_lift.py inputs/wa/WA.exe generated
+          python3 tools/wa_lift.py inputs/wa -o generated
           python3 tools/pack_android_assets.py inputs/wa inputs/android_assets/wa --image-bin generated/exe/image.bin
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
       - name: Cache native ccache objects

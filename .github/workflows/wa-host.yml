@@ -32,8 +32,8 @@ jobs:
           tar -xzf wa-assets.tar.gz -C inputs/wa
       - name: Lift WA.exe and verify SIMD parity
         run: |
-          python3 tools/wa_lift.py inputs/wa/WA.exe generated
-          python3 tests/compare_simd.py inputs/wa/WA.exe --generated generated/exe
+          python3 tools/wa_lift.py inputs/wa -o generated
+          python3 tests/compare_simd.py generated
       - name: Build host runner and run CTest suite
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWA_ASSETS="$PWD/inputs/wa"
