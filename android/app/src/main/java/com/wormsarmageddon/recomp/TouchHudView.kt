@@ -9,6 +9,7 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -16,6 +17,7 @@ import android.view.View
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Clean, modern Worms Armageddon HUD & Main Menu branding overlay:
@@ -80,6 +82,15 @@ class TouchHudView(
             }
         }
 
+    var escMenuOpen: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                if (value) releaseAllHeldKeys()
+                invalidate()
+            }
+        }
+
     var onMainMenu: Boolean = false
         set(value) {
             if (field != value) {
@@ -100,8 +111,19 @@ class TouchHudView(
     private val logoRect = RectF()
     private val vpRect = RectF()
     private val joyRect = RectF()
+    private val wpRect = RectF()
     private val stampRect = RectF()
     private val arcRect = RectF()
+
+    fun updateWeaponPanelRect(left: Float, top: Float, right: Float, bottom: Float) {
+        if (abs(wpRect.left - left) > 0.5f || abs(wpRect.top - top) > 0.5f ||
+            abs(wpRect.right - right) > 0.5f || abs(wpRect.bottom - bottom) > 0.5f
+        ) {
+            wpRect.set(left, top, right, bottom)
+            updateCloseOrbPosition()
+            invalidate()
+        }
+    }
 
     fun updateJoystickRect(left: Float, top: Float, right: Float, bottom: Float) {
         if (abs(joyRect.left - left) > 0.5f || abs(joyRect.top - top) > 0.5f ||
@@ -152,7 +174,14 @@ class TouchHudView(
     private val btnFlip = ActionOrb(OrbKind.BACKFLIP, VK_BACK, isHold = true)
     private val orbs = listOf(btnFire, btnWeapons, btnJump, btnFlip)
 
-    // Compact close button shown ONLY when weaponPanelOpen == true (outside bottom-right weapon grid!)
+    // Crisp 24x24 VectorDrawable HUD icons tinted per state (better-ui)
+    private val icFire: Drawable? = context.getDrawable(R.drawable.ic_hud_fire)?.mutate()
+    private val icWeapons: Drawable? = context.getDrawable(R.drawable.ic_hud_weapons)?.mutate()
+    private val icJump: Drawable? = context.getDrawable(R.drawable.ic_hud_jump)?.mutate()
+    private val icBackflip: Drawable? = context.getDrawable(R.drawable.ic_hud_backflip)?.mutate()
+    private val icClose: Drawable? = context.getDrawable(R.drawable.ic_hud_close)?.mutate()
+
+    // Compact close button shown ONLY when weaponPanelOpen == true (positioned cleanly outside magnified panel!)
     private var closeWeaponCx = 0f
     private var closeWeaponCy = 0f
     private var closeWeaponR = 0f
@@ -202,8 +231,21 @@ class TouchHudView(
         btnFlip.cy = btnJump.cy + dp(14f)
 
         closeWeaponR = dp(24f)
-        closeWeaponCx = wf - dp(38f)
-        closeWeaponCy = dp(38f)
+        updateCloseOrbPosition()
+    }
+
+    private fun updateCloseOrbPosition() {
+        val wf = width.toFloat()
+        val hf = height.toFloat()
+        if (wf <= 0f || hf <= 0f) return
+        if (!wpRect.isEmpty && wpRect.width() > 32f) {
+            // Dock cleanly to the top-left of the magnified Weapon Panel so it NEVER covers a weapon slot
+            closeWeaponCx = (wpRect.left - closeWeaponR - dp(12f)).coerceIn(closeWeaponR + dp(12f), wf - closeWeaponR - dp(12f))
+            closeWeaponCy = (wpRect.top + closeWeaponR).coerceIn(closeWeaponR + dp(12f), hf - closeWeaponR - dp(12f))
+        } else {
+            closeWeaponCx = wf - dp(38f)
+            closeWeaponCy = dp(38f)
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -221,7 +263,7 @@ class TouchHudView(
             }
         }
 
-        if (!inMatch || !hudEnabled) return
+        if (!inMatch || !hudEnabled || escMenuOpen) return
 
         // Crisp metallic bezel + Aim/Walk compass pips framing the bottom-left RadialGamePad
         if (!joyRect.isEmpty) {
@@ -301,24 +343,26 @@ class TouchHudView(
     private fun drawCloseWeaponOrb(canvas: Canvas) {
         val pressed = closeWeaponPointerId != MotionEvent.INVALID_POINTER_ID
         canvas.save()
-        if (pressed) canvas.scale(0.94f, 0.94f, closeWeaponCx, closeWeaponCy)
+        if (pressed) canvas.scale(0.96f, 0.96f, closeWeaponCx, closeWeaponCy)
 
         fillPaint.shader = null
-        fillPaint.color = Color.argb(120, 0, 0, 0)
+        fillPaint.color = Color.argb(135, 0, 0, 0)
         canvas.drawCircle(closeWeaponCx, closeWeaponCy + dp(2f), closeWeaponR, fillPaint)
 
-        fillPaint.color = if (pressed) Color.argb(235, 255, 214, 0) else Color.argb(215, 26, 33, 44)
+        fillPaint.color = if (pressed) Color.argb(240, 255, 214, 0) else Color.argb(225, 24, 31, 42)
         canvas.drawCircle(closeWeaponCx, closeWeaponCy, closeWeaponR, fillPaint)
 
+        // Subtle inner top bevel sheen
+        strokePaint.strokeWidth = dp(1f)
+        strokePaint.color = Color.argb(if (pressed) 45 else 34, 255, 255, 255)
+        canvas.drawCircle(closeWeaponCx, closeWeaponCy, closeWeaponR - dp(2.0f), strokePaint)
+
         strokePaint.strokeWidth = dp(1.6f)
-        strokePaint.color = if (pressed) Color.rgb(255, 245, 160) else Color.argb(210, 255, 214, 0)
+        strokePaint.color = if (pressed) Color.rgb(255, 245, 160) else Color.argb(220, 255, 214, 0)
         canvas.drawCircle(closeWeaponCx, closeWeaponCy, closeWeaponR - dp(0.8f), strokePaint)
 
-        iconPaint.color = if (pressed) Color.rgb(17, 21, 26) else Color.argb(245, 248, 250, 252)
-        iconPaint.strokeWidth = dp(2.2f)
-        val arm = closeWeaponR * 0.34f
-        canvas.drawLine(closeWeaponCx - arm, closeWeaponCy - arm, closeWeaponCx + arm, closeWeaponCy + arm, iconPaint)
-        canvas.drawLine(closeWeaponCx + arm, closeWeaponCy - arm, closeWeaponCx - arm, closeWeaponCy + arm, iconPaint)
+        val fg = if (pressed) Color.rgb(17, 21, 26) else Color.argb(248, 248, 250, 252)
+        drawVectorIcon(canvas, icClose, closeWeaponCx, closeWeaponCy, closeWeaponR * 0.92f, fg)
 
         canvas.restore()
     }
@@ -465,26 +509,26 @@ class TouchHudView(
 
         canvas.save()
         if (pressed) {
-            canvas.scale(0.94f, 0.94f, orb.cx, orb.cy)
+            canvas.scale(0.96f, 0.96f, orb.cx, orb.cy)
         }
 
-        // Soft drop shadow
+        // Layered soft drop shadow
         fillPaint.shader = null
-        fillPaint.color = Color.argb(120, 0, 0, 0)
+        fillPaint.color = Color.argb(130, 0, 0, 0)
         canvas.drawCircle(orb.cx, orb.cy + dp(2.5f), orb.r, fillPaint)
 
         // Tactile radial gunmetal-to-accent surface
         val innerColor = when {
-            isFire && pressed -> Color.argb(235, 255, 132, 0)
-            isFire -> Color.argb(205, 198, 42, 32)
-            pressed -> Color.argb(225, 255, 214, 0)
-            else -> Color.argb(190, 34, 42, 54)
+            isFire && pressed -> Color.argb(240, 255, 132, 0)
+            isFire -> Color.argb(212, 206, 46, 36)
+            pressed -> Color.argb(232, 255, 214, 0)
+            else -> Color.argb(198, 36, 44, 58)
         }
         val outerColor = when {
-            isFire && pressed -> Color.argb(235, 215, 38, 22)
-            isFire -> Color.argb(195, 112, 20, 18)
-            pressed -> Color.argb(215, 210, 152, 0)
-            else -> Color.argb(175, 17, 22, 30)
+            isFire && pressed -> Color.argb(240, 218, 38, 22)
+            isFire -> Color.argb(202, 118, 20, 18)
+            pressed -> Color.argb(222, 214, 154, 0)
+            else -> Color.argb(184, 17, 22, 30)
         }
         fillPaint.shader = RadialGradient(
             orb.cx - orb.r * 0.25f, orb.cy - orb.r * 0.3f, orb.r * 1.25f,
@@ -493,14 +537,19 @@ class TouchHudView(
         canvas.drawCircle(orb.cx, orb.cy, orb.r, fillPaint)
         fillPaint.shader = null
 
+        // Subtle inner bevel ring for crisp tactile depth
+        strokePaint.strokeWidth = dp(1.0f)
+        strokePaint.color = Color.argb(if (pressed) 48 else 32, 255, 255, 255)
+        canvas.drawCircle(orb.cx, orb.cy, orb.r - dp(2.2f), strokePaint)
+
         // Outer metallic rim
         strokePaint.strokeWidth = dp(if (isFire) 2.0f else 1.5f)
         strokePaint.color = when {
-            pressed -> Color.argb(245, 255, 238, 128)
-            isFire -> Color.argb(220, 255, 170, 90)
-            else -> Color.argb(150, 230, 240, 255)
+            pressed -> Color.argb(248, 255, 238, 128)
+            isFire -> Color.argb(225, 255, 176, 98)
+            else -> Color.argb(165, 230, 240, 255)
         }
-        canvas.drawCircle(orb.cx, orb.cy, orb.r - dp(0.75f), strokePaint)
+        canvas.drawCircle(orb.cx, orb.cy, orb.r - dp(0.8f), strokePaint)
 
         // Live radial power charge ring around FIRE while charging a shot!
         if (isFire && pressed) {
@@ -513,116 +562,30 @@ class TouchHudView(
             canvas.drawArc(arcRect, -90f, 360f * frac, false, strokePaint)
         }
 
-        // Crisp vector icon inside each orb
-        val fg = if (pressed && !isFire) Color.rgb(17, 21, 26) else Color.argb(245, 248, 250, 252)
-        iconPaint.color = fg
-        iconPaint.strokeWidth = dp(2.1f)
-
+        // Crisp optically-centered 24x24 VectorDrawable icon tinted per state
+        val fg = if (pressed && !isFire) Color.rgb(17, 21, 26) else Color.argb(248, 248, 250, 252)
         when (orb.kind) {
-            OrbKind.FIRE -> drawFireIcon(canvas, orb.cx, orb.cy, orb.r * 0.44f, fg)
-            OrbKind.WEAPONS -> drawWeaponsCrateIcon(canvas, orb.cx, orb.cy, orb.r * 0.44f, fg, pressed)
-            OrbKind.JUMP -> drawJumpIcon(canvas, orb.cx, orb.cy, orb.r * 0.44f)
-            OrbKind.BACKFLIP -> drawBackflipIcon(canvas, orb.cx, orb.cy, orb.r * 0.44f)
+            OrbKind.FIRE -> drawVectorIcon(canvas, icFire, orb.cx, orb.cy, orb.r * 1.14f, fg)
+            OrbKind.WEAPONS -> drawVectorIcon(canvas, icWeapons, orb.cx, orb.cy, orb.r * 1.12f, fg)
+            OrbKind.JUMP -> drawVectorIcon(canvas, icJump, orb.cx, orb.cy, orb.r * 1.12f, fg)
+            OrbKind.BACKFLIP -> drawVectorIcon(canvas, icBackflip, orb.cx, orb.cy, orb.r * 1.10f, fg)
         }
 
         canvas.restore()
     }
 
-    private fun drawFireIcon(canvas: Canvas, cx: Float, cy: Float, s: Float, fg: Int) {
-        // Unmistakable Bazooka Rocket / Blast icon + crisp "FIRE" label (never confused with Aim!)
-        val ry = cy - s * 0.28f
-        canvas.save()
-        canvas.rotate(-35f, cx, ry)
-
-        // Rocket fuselage
-        iconPath.reset()
-        iconPath.moveTo(cx + s * 0.72f, ry)
-        iconPath.quadTo(cx + s * 0.25f, ry - s * 0.34f, cx - s * 0.36f, ry - s * 0.26f)
-        iconPath.lineTo(cx - s * 0.36f, ry + s * 0.26f)
-        iconPath.quadTo(cx + s * 0.25f, ry + s * 0.34f, cx + s * 0.72f, ry)
-        iconPath.close()
-        fillPaint.shader = null
-        fillPaint.color = fg
-        canvas.drawPath(iconPath, fillPaint)
-
-        // Tail fins
-        iconPath.reset()
-        iconPath.moveTo(cx - s * 0.20f, ry - s * 0.24f)
-        iconPath.lineTo(cx - s * 0.52f, ry - s * 0.46f)
-        iconPath.lineTo(cx - s * 0.42f, ry - s * 0.14f)
-        iconPath.close()
-        canvas.drawPath(iconPath, fillPaint)
-
-        iconPath.reset()
-        iconPath.moveTo(cx - s * 0.20f, ry + s * 0.24f)
-        iconPath.lineTo(cx - s * 0.52f, ry + s * 0.46f)
-        iconPath.lineTo(cx - s * 0.42f, ry + s * 0.14f)
-        iconPath.close()
-        canvas.drawPath(iconPath, fillPaint)
-
-        // Yellow-orange thrust flame
-        fillPaint.color = Color.rgb(255, 224, 64)
-        iconPath.reset()
-        iconPath.moveTo(cx - s * 0.40f, ry - s * 0.16f)
-        iconPath.lineTo(cx - s * 0.78f, ry)
-        iconPath.lineTo(cx - s * 0.40f, ry + s * 0.16f)
-        iconPath.close()
-        canvas.drawPath(iconPath, fillPaint)
-        canvas.restore()
-
-        // Crisp "FIRE" micro-label below rocket
-        textPaint.textSize = (s * 0.56f).coerceIn(dp(8.5f), dp(11.5f))
-        textPaint.letterSpacing = 0.08f
-        textPaint.textAlign = Paint.Align.CENTER
-        textPaint.color = Color.argb(245, 255, 244, 210)
-        canvas.drawText("FIRE", cx, cy + s * 0.88f, textPaint)
-        textPaint.letterSpacing = 0f
-        textPaint.textAlign = Paint.Align.LEFT
-    }
-
-    private fun drawWeaponsCrateIcon(canvas: Canvas, cx: Float, cy: Float, s: Float, fg: Int, pressed: Boolean) {
-        // Stylized military ammo/weapon crate with diagonal cross-brace
-        val half = s * 0.78f
-        arcRect.set(cx - half, cy - half, cx + half, cy + half)
-        canvas.drawRoundRect(arcRect, dp(3f), dp(3f), iconPaint)
-        iconPaint.strokeWidth = dp(1.7f)
-        canvas.drawLine(cx - half, cy - half * 0.32f, cx + half, cy - half * 0.32f, iconPaint)
-        canvas.drawLine(cx - half * 0.45f, cy + half * 0.52f, cx + half * 0.45f, cy - half * 0.08f, iconPaint)
-        fillPaint.color = if (pressed) Color.rgb(17, 21, 26) else Color.rgb(255, 214, 0)
-        canvas.drawCircle(cx, cy - half * 0.66f, dp(1.8f), fillPaint)
-    }
-
-    private fun drawJumpIcon(canvas: Canvas, cx: Float, cy: Float, s: Float) {
-        // Forward-upward jump arc + crisp arrowhead
-        iconPath.reset()
-        iconPath.moveTo(cx - s * 0.68f, cy + s * 0.52f)
-        iconPath.quadTo(cx - s * 0.15f, cy - s * 0.78f, cx + s * 0.56f, cy - s * 0.25f)
-        canvas.drawPath(iconPath, iconPaint)
-
-        // Arrowhead at top-right of arc
-        iconPath.reset()
-        iconPath.moveTo(cx + s * 0.14f, cy - s * 0.52f)
-        iconPath.lineTo(cx + s * 0.62f, cy - s * 0.22f)
-        iconPath.lineTo(cx + s * 0.24f, cy + s * 0.14f)
-        canvas.drawPath(iconPath, iconPaint)
-    }
-
-    private fun drawBackflipIcon(canvas: Canvas, cx: Float, cy: Float, s: Float) {
-        // Curved counter-clockwise backflip loop + arrowhead
-        arcRect.set(cx - s * 0.64f, cy - s * 0.62f, cx + s * 0.64f, cy + s * 0.66f)
-        canvas.drawArc(arcRect, -20f, -250f, false, iconPaint)
-
-        val ax = cx - s * 0.62f
-        val ay = cy - s * 0.06f
-        iconPath.reset()
-        iconPath.moveTo(ax - s * 0.28f, ay - s * 0.26f)
-        iconPath.lineTo(ax, ay + s * 0.18f)
-        iconPath.lineTo(ax + s * 0.34f, ay - s * 0.12f)
-        canvas.drawPath(iconPath, iconPaint)
+    private fun drawVectorIcon(canvas: Canvas, d: Drawable?, cx: Float, cy: Float, size: Float, tint: Int) {
+        if (d == null) return
+        val half = (size * 0.5f).roundToInt()
+        val icx = cx.roundToInt()
+        val icy = cy.roundToInt()
+        d.setTint(tint)
+        d.setBounds(icx - half, icy - half, icx + half, icy + half)
+        d.draw(canvas)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!inMatch || !hudEnabled) return false
+        if (!inMatch || !hudEnabled || escMenuOpen) return false
         val action = event.actionMasked
         val idx = event.actionIndex
         val pid = event.getPointerId(idx)

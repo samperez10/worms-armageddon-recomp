@@ -197,14 +197,21 @@ bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va) {
         else if (msg == 0x00f7u) { if (w) w->hbitmap = lp; res = 0u; } // BM_SETIMAGE
         else if (msg == 0x0201u) { // WM_LBUTTONDOWN
             if (w && w->enabled) {
+                w->btn_pressed = true;
                 p->capture_hwnd = hwnd;
                 update_focus_and_ime(p, hwnd);
                 w->needs_paint = true;
             }
             res = 0u;
         } else if (msg == 0x0202u) { // WM_LBUTTONUP
+            bool was_pressed = (w && w->btn_pressed);
+            if (w) w->btn_pressed = false;
             if (p->capture_hwnd == hwnd) p->capture_hwnd = 0;
-            if (w && w->enabled) {
+            // Authentic Win32 BUTTON behavior: ONLY fire BN_CLICKED if BUTTON itself
+            // received WM_LBUTTONDOWN. Subclassed CButtonBase handles WM_LBUTTONDOWN
+            // without calling Default() and posts WM_COMMAND(BN_CLICKED) itself in
+            // sub_41cf90; firing here too caused double-clicks & stray bounce-backs!
+            if (w && w->enabled && was_pressed) {
                 int16_t cx = (int16_t)(lp & 0xffffu), cy = (int16_t)((lp >> 16) & 0xffffu);
                 if (cx >= 0 && cy >= 0 && cx < w->w && cy < w->h) {
                     uint32_t bs = w->style & 0x0fu;
@@ -214,6 +221,10 @@ bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va) {
                 }
                 w->needs_paint = true;
             }
+            res = 0u;
+        } else if (msg == 0x001fu || msg == 0x0215u) { // WM_CANCELMODE / WM_CAPTURECHANGED
+            if (w) w->btn_pressed = false;
+            if (p->capture_hwnd == hwnd) p->capture_hwnd = 0;
             res = 0u;
         } else res = def_window_proc(p, hwnd, msg, wp, lp);
     } else if (va == WA_PROC_STATIC) {
@@ -508,9 +519,8 @@ void wa_dump_window_tree(WAProcess* p) {
     fflush(stdout);
 }
 
-static uint32_t hit_test_window(WAProcess* p, int32_t x, int32_t y) {
-    if (p->capture_hwnd && find_win(p, p->capture_hwnd)) return p->capture_hwnd;
-    // Prefer deepest visible child window/control containing (x, y)
+static uint32_t hit_test_window_at(WAProcess* p, int32_t x, int32_t y, bool use_capture) {
+    if (use_capture && p->capture_hwnd && find_win(p, p->capture_hwnd)) return p->capture_hwnd;
     uint32_t best = p->main_hwnd;
     int best_depth = -1;
     for (int i = WA_MAX_WINDOWS - 1; i >= 0; i--) {
@@ -538,8 +548,205 @@ static uint32_t hit_test_window(WAProcess* p, int32_t x, int32_t y) {
     return best;
 }
 
+static uint32_t hit_test_window(WAProcess* p, int32_t x, int32_t y) {
+    return hit_test_window_at(p, x, y, true);
+}
+
+static void purge_stale_mouse_msgs(WAProcess* p) {
+    if (!p) return;
+    p->capture_hwnd = 0;
+    p->mouse_buttons = 0;
+    p->key_state[0x01] = 0;
+    p->key_state[0x02] = 0;
+    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+        if (p->windows[i].used) p->windows[i].btn_pressed = false;
+    }
+    if (p->msg_count == 0) return;
+    WAMsg kept[WA_MAX_MSGS];
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < p->msg_count; i++) {
+        WAMsg m = p->msgs[(p->msg_head + i) % WA_MAX_MSGS];
+        bool is_mouse = (m.msg >= 0x0200u && m.msg <= 0x020au);
+        if (!is_mouse) kept[k++] = m;
+    }
+    for (uint32_t i = 0; i < k; i++) p->msgs[i] = kept[i];
+    p->msg_head = 0;
+    p->msg_tail = k % WA_MAX_MSGS;
+    p->msg_count = k;
+}
+
+static inline bool wa_guest_ptr_ok(uint32_t va, uint32_t size) {
+    return va >= 0x00400000u && (va + size) > va && (va + size) <= WA_ARENA_SIZE;
+}
+
+static uint32_t wa_get_in_match_session(WAProcess* p, uint32_t* out_input_mgr, uint32_t* out_game_env) {
+    if (out_input_mgr) *out_input_mgr = 0;
+    if (out_game_env) *out_game_env = 0;
+    if (!p || !p->cpu.mem || !p->in_game_opengl) return 0;
+    // Frontend menus have an active visible #32770 dialog; live matches never do
+    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+        if (p->windows[i].used && p->windows[i].is_dialog && p->windows[i].visible) {
+            return 0;
+        }
+    }
+    uint8_t* mem = p->cpu.mem;
+    uint32_t input_mgr = mem_rd32(mem, 0x007a0884u);
+    if (!wa_guest_ptr_ok(input_mgr, 0xb0u)) return 0;
+    uint32_t session = mem_rd32(mem, input_mgr + 0xa0u);
+    if (!wa_guest_ptr_ok(session, 0x4a0u)) return 0;
+    uint32_t game_env = mem_rd32(mem, session + 0x488u);
+    if (!wa_guest_ptr_ok(game_env, 0x7800u)) return 0;
+    if (out_input_mgr) *out_input_mgr = input_mgr;
+    if (out_game_env) *out_game_env = game_env;
+    return session;
+}
+
+bool wa_ui_get_weapon_panel_info(WAProcess* p, WAWeaponPanelInfo* out) {
+    if (out) memset(out, 0, sizeof(*out));
+    uint32_t game_env = 0;
+    uint32_t session = wa_get_in_match_session(p, NULL, &game_env);
+    if (!session || !game_env) return false;
+    uint8_t* mem = p->cpu.mem;
+    uint32_t wp = mem_rd32(mem, game_env + 0x548u);
+    if (!wa_guest_ptr_ok(wp, 0x200u)) return false;
+
+    int32_t open_flag = (int32_t)mem_rd32(mem, wp + 0x1dcu);
+    int32_t slide_t = (int32_t)mem_rd32(mem, wp + 0x1d4u);
+    int32_t wp_w = (int32_t)mem_rd32(mem, wp + 0x4cu);
+    int32_t wp_h = (int32_t)mem_rd32(mem, wp + 0x50u);
+    int32_t fw = (int32_t)mem_rd32(mem, game_env + 0x77acu);
+    int32_t fh = (int32_t)mem_rd32(mem, game_env + 0x77b4u);
+    if (fw < 320 || fw > 4096) fw = (int32_t)(p->fb_width ? p->fb_width : 640u);
+    if (fh < 240 || fh > 4096) fh = (int32_t)(p->fb_height ? p->fb_height : 480u);
+
+    if (slide_t < 0) slide_t = 0;
+    if (slide_t > 0x10000) slide_t = 0x10000;
+    bool valid_dims = (wp_w >= 64 && wp_w <= fw && wp_h >= 64 && wp_h <= fh);
+    bool is_open = (open_flag != 0) && valid_dims;
+    if (out) {
+        int32_t slide_x = (int32_t)(((int64_t)(wp_w + 30) * (0x10000 - slide_t)) >> 16);
+        out->open = is_open;
+        out->slide_t = slide_t;
+        out->panel_x = fw - wp_w - 12 + slide_x;
+        out->panel_y = fh - wp_h - 24;
+        out->panel_w = wp_w;
+        out->panel_h = wp_h;
+    }
+    return is_open;
+}
+
+bool wa_ui_is_esc_menu_open(WAProcess* p) {
+    uint32_t session = wa_get_in_match_session(p, NULL, NULL);
+    if (!session) return false;
+    uint32_t esc_state = mem_rd32(p->cpu.mem, session + 0x434u);
+    return esc_state == 1u || esc_state == 2u;
+}
+
+bool wa_ui_quit_match_to_menu(WAProcess* p) {
+    uint32_t game_env = 0;
+    uint32_t session = wa_get_in_match_session(p, NULL, &game_env);
+    if (!session || !game_env) return false;
+    uint8_t* mem = p->cpu.mem;
+
+    // Close Weapon Panel & Esc overlay if open so WA transitions straight back to frontend menu
+    uint32_t wp = mem_rd32(mem, game_env + 0x548u);
+    if (wa_guest_ptr_ok(wp, 0x200u)) {
+        mem_wr32(mem, wp + 0x1dcu, 0u);
+    }
+    mem_wr32(mem, session + 0x434u, 0u);
+    mem_wr32(mem, session + 0x474u, 1u);
+
+    uint32_t is_net = mem_rd32(mem, game_env + 0x1cu);
+    CpuContext* c = &p->cpu;
+    CpuContext saved = *c;
+    // Call WA.exe's exact native Quit-Match handler (same as clicking Esc -> Quit -> Yes at 0x53616e/0x536180)
+    c->eax = session;
+    if (is_net == 0u) {
+        push32(c, 1u);
+        push32(c, 0x00536173u);
+        recomp_dispatch(c, 0x00536550u); // sub_536550(session, 1) — offline/hotseat/mission quit
+    } else {
+        push32(c, 0x00536185u);
+        recomp_dispatch(c, 0x00536270u); // sub_536270(session) — Wi-Fi/LAN graceful disconnect
+    }
+    *c = saved;
+    return true;
+}
+
+void wa_ui_sync_in_match_cursor(WAProcess* p, int32_t gx, int32_t gy) {
+    uint32_t input_mgr = 0, game_env = 0;
+    uint32_t session = wa_get_in_match_session(p, &input_mgr, &game_env);
+    if (!session || !input_mgr || !game_env) return;
+    uint8_t* mem = p->cpu.mem;
+
+    WAWeaponPanelInfo wpi;
+    if (wa_ui_get_weapon_panel_info(p, &wpi)) {
+        uint32_t wp = mem_rd32(mem, game_env + 0x548u);
+        if (wa_guest_ptr_ok(wp, 0x200u)) {
+            int32_t lx = gx - wpi.panel_x;
+            int32_t ly = gy - wpi.panel_y;
+            if (lx < 0) lx = 0;
+            if (lx >= wpi.panel_w) lx = wpi.panel_w - 1;
+            if (ly < 0) ly = 0;
+            if (ly >= wpi.panel_h) ly = wpi.panel_h - 1;
+            // Snap Weapon Panel red pointer directly in 16.16 fixed-point panel-local coords
+            mem_wr32(mem, wp + 0x5cu, (uint32_t)(lx << 16));
+            mem_wr32(mem, wp + 0x60u, (uint32_t)(ly << 16));
+            mem_wr32(mem, wp + 0x3cu, 0u);
+            mem_wr32(mem, wp + 0x40u, 0u);
+            mem_wr32(mem, wp + 0x44u, 0u);
+            mem_wr32(mem, wp + 0x48u, 0u);
+            // Zero relative mouse delta & anchor baseline so WM_MOUSEMOVE doesn't drift away
+            mem_wr32(mem, input_mgr + 0x78u, 0u);
+            mem_wr32(mem, input_mgr + 0x7cu, 0u);
+            mem_wr32(mem, input_mgr + 0x80u, (uint32_t)gx);
+            mem_wr32(mem, input_mgr + 0x84u, (uint32_t)gy);
+            return;
+        }
+    }
+
+    // Exact 1-tap cursor mapping for WA's native in-match Esc Pause/Surrender menu ([session+0x434])
+    uint32_t esc_state = mem_rd32(mem, session + 0x434u);
+    if (esc_state == 1u || esc_state == 2u) {
+        int32_t fw = (int32_t)mem_rd32(mem, game_env + 0x77acu);
+        int32_t fh = (int32_t)mem_rd32(mem, game_env + 0x77b4u);
+        if (fw < 320 || fw > 4096) fw = (int32_t)(p->fb_width ? p->fb_width : 640u);
+        if (fh < 240 || fh > 4096) fh = (int32_t)(p->fb_height ? p->fb_height : 480u);
+        int32_t w30 = (int32_t)mem_rd32(mem, session + 0x440u);
+        int32_t h30 = (int32_t)mem_rd32(mem, session + 0x444u);
+        int32_t w38 = (int32_t)mem_rd32(mem, session + 0x448u);
+        uint32_t dlg = mem_rd32(mem, session + (esc_state == 1u ? 0x30u : 0x38u));
+        if (wa_guest_ptr_ok(dlg, 0x30u)) {
+            int32_t ox = (esc_state == 1u) ? ((fw - w30) / 2) : ((fw - w38) / 2);
+            int32_t oy = (esc_state == 1u) ? ((fh - h30) / 2 - 64) : ((fh + h30) / 2 - 56);
+            int32_t min_x = (int32_t)mem_rd32(mem, dlg + 0x1cu);
+            int32_t min_y = (int32_t)mem_rd32(mem, dlg + 0x20u);
+            int32_t max_x = (int32_t)mem_rd32(mem, dlg + 0x24u);
+            int32_t max_y = (int32_t)mem_rd32(mem, dlg + 0x28u);
+            int32_t lx = gx - ox;
+            int32_t ly = gy - oy;
+            if (max_x > min_x) {
+                if (lx < min_x) lx = min_x;
+                if (lx > max_x) lx = max_x;
+            }
+            if (max_y > min_y) {
+                if (ly < min_y) ly = min_y;
+                if (ly > max_y) ly = max_y;
+            }
+            mem_wr32(mem, dlg + 0x10u, (uint32_t)lx);
+            mem_wr32(mem, dlg + 0x14u, (uint32_t)ly);
+            mem_wr32(mem, dlg + 0x18u, 1u);
+            mem_wr32(mem, input_mgr + 0x78u, 0u);
+            mem_wr32(mem, input_mgr + 0x7cu, 0u);
+            mem_wr32(mem, input_mgr + 0x80u, (uint32_t)gx);
+            mem_wr32(mem, input_mgr + 0x84u, (uint32_t)gy);
+        }
+    }
+}
+
 void wa_inject_mouse_move(WAProcess* p, int32_t x, int32_t y) {
     p->mouse_x = x; p->mouse_y = y;
+    wa_ui_sync_in_match_cursor(p, x, y);
     uint32_t target = hit_test_window(p, x, y);
     if (!target) return;
     int32_t ox = 0, oy = 0;
@@ -556,6 +763,7 @@ bool wa_ui_is_point_in_edit(WAProcess* p, int32_t x, int32_t y) {
 
 void wa_inject_mouse_button(WAProcess* p, int button, bool down, int32_t x, int32_t y) {
     p->mouse_x = x; p->mouse_y = y;
+    wa_ui_sync_in_match_cursor(p, x, y);
     uint32_t mk = (button == 0) ? 1u : 2u; // MK_LBUTTON=1, MK_RBUTTON=2
     if (down) p->mouse_buttons |= mk; else p->mouse_buttons &= ~mk;
     p->key_state[(button == 0) ? 0x01 : 0x02] = down ? 0x80 : 0x00;
@@ -933,9 +1141,12 @@ static void destroy_send_ncdestroy_and_free(WAProcess* p, uint32_t hwnd) {
 }
 
 static void destroy_window_recursive(WAProcess* p, uint32_t hwnd) {
-    if (!hwnd || !find_win(p, hwnd)) return;
+    WAWindow* root = hwnd ? find_win(p, hwnd) : NULL;
+    if (!root) return;
+    bool was_dialog = root->is_dialog;
     destroy_send_destroy_pass(p, hwnd);
     destroy_send_ncdestroy_and_free(p, hwnd);
+    if (was_dialog) purge_stale_mouse_msgs(p);
     // Repaint backdrop and remaining visible windows so closed popups leave zero leftover artifacts
     for (int i = 0; i < WA_MAX_WINDOWS; i++) {
         if (p->windows[i].used && p->windows[i].visible) {
@@ -1191,6 +1402,8 @@ bool wa_user32_call(WAProcess* p, const char* name) {
             if (w->visible) {
                 mark_window_and_parent_dirty(p, w, false);
             } else if (was_vis) {
+                w->btn_pressed = false;
+                if (w->is_dialog) purge_stale_mouse_msgs(p);
                 mark_window_and_parent_dirty(p, w, true);
             }
         }
@@ -1694,15 +1907,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     }
     if (!strcmp(name, "WindowFromPoint")) {
         int32_t x = (int32_t)wa_arg(c, 0), y = (int32_t)wa_arg(c, 1);
-        uint32_t found = p->main_hwnd;
-        for (int i = WA_MAX_WINDOWS - 1; i >= 0; i--) {
-            WAWindow* w = &p->windows[i];
-            if (!w->used || !w->visible) continue;
-            if (w->ctrl_kind == WA_CTRL_BUTTON && (w->style & 0x0fu) == 7u) continue;
-            int32_t ox = 0, oy = 0;
-            wa_ui_get_window_origin(p, w->hwnd, &ox, &oy);
-            if (x >= ox && x < ox + w->w && y >= oy && y < oy + w->h) { found = w->hwnd; break; }
-        }
+        uint32_t found = hit_test_window_at(p, x, y, false);
         wa_ret(c, 2, found);
         return true;
     }
@@ -1815,6 +2020,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     if (!strcmp(name, "EndDialog")) {
         WAWindow* w = find_win(p, wa_arg(c, 0));
         if (w) { w->dialog_ended = true; w->dialog_result = (int32_t)wa_arg(c, 1); }
+        purge_stale_mouse_msgs(p);
         wa_ret(c, 2, 1u);
         return true;
     }

@@ -10,6 +10,7 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
+#include <math.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdbool.h>
@@ -33,6 +34,7 @@ typedef enum {
     EV_CHAR       = 6,
     EV_SET_RES    = 7,
     EV_QUIT       = 8,
+    EV_QUIT_MATCH = 9,
 } WAEventKind;
 
 typedef struct {
@@ -82,6 +84,13 @@ typedef struct {
     bool in_match;
     bool ime_visible;
     bool on_main_menu;
+    bool wp_open;
+    bool esc_menu_open;
+    int32_t wp_slide_t;
+    int32_t wp_src_x, wp_src_y, wp_src_w, wp_src_h;
+    int32_t wp_dst_x, wp_dst_y, wp_dst_w, wp_dst_h;
+    int32_t wp_vis_src_x, wp_vis_src_y, wp_vis_src_w, wp_vis_src_h;
+    bool wp_magnified;
     int32_t logo_x, logo_y, logo_w, logo_h;
 
     // EGL / GLES2 surface (owned solely by render thread)
@@ -187,6 +196,9 @@ static uint32_t drain_events(WAAndroidSession* s) {
                 s->proc.quit_posted = true;
                 longjmp(s->exit_jb, 1);
                 break;
+            case EV_QUIT_MATCH:
+                wa_ui_quit_match_to_menu(&s->proc);
+                break;
         }
     }
     return n;
@@ -246,6 +258,9 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     bool in_match_now = detect_in_match(p, rgba, w, h);
     int32_t lx = 0, ly = 0, lw = 0, lh = 0;
     bool on_mm = detect_main_menu_logo(p, in_match_now, &lx, &ly, &lw, &lh);
+    WAWeaponPanelInfo wpi;
+    bool wp_open_now = in_match_now && wa_ui_get_weapon_panel_info(p, &wpi);
+    bool esc_open_now = in_match_now && wa_ui_is_esc_menu_open(p);
 
     // Zero-copy pointer swap with render thread + condvar wake
     pthread_mutex_lock(&s->fb_lock);
@@ -262,6 +277,19 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     s->in_match = in_match_now;
     s->ime_visible = p->ime_visible;
     s->on_main_menu = on_mm;
+    s->wp_open = wp_open_now;
+    s->esc_menu_open = esc_open_now;
+    if (wp_open_now) {
+        s->wp_slide_t = wpi.slide_t;
+        s->wp_src_x = wpi.panel_x;
+        s->wp_src_y = wpi.panel_y;
+        s->wp_src_w = wpi.panel_w;
+        s->wp_src_h = wpi.panel_h;
+    } else {
+        s->wp_slide_t = 0;
+        s->wp_src_w = 0;
+        s->wp_src_h = 0;
+    }
     if (on_mm) {
         s->logo_x = lx; s->logo_y = ly; s->logo_w = lw; s->logo_h = lh;
     }
@@ -388,6 +416,33 @@ static const char* kFragSrc =
     "  gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n"
     "}\n";
 
+// Sharp-bilinear pixel-art upscaler for the magnified Weapon Panel overlay:
+// keeps 1px grid lines & weapon sprites razor-sharp with smooth sub-texel edges at any scale.
+static const char* kSharpFragSrc =
+    "precision mediump float;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec2 u_tex_size;\n"
+    "uniform vec2 u_scale;\n"
+    "uniform vec4 u_uv_bounds;\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "  vec2 texel = v_uv * u_tex_size - 0.5;\n"
+    "  vec2 fl = floor(texel);\n"
+    "  vec2 f = texel - fl;\n"
+    "  vec2 aa = clamp((f - 0.5) * u_scale + 0.5, 0.0, 1.0);\n"
+    "  vec2 uv = (fl + 0.5 + aa) / u_tex_size;\n"
+    "  uv = clamp(uv, u_uv_bounds.xy, u_uv_bounds.zw);\n"
+    "  vec4 c = texture2D(u_tex, uv);\n"
+    "  gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n"
+    "}\n";
+
+static const char* kSolidFragSrc =
+    "precision mediump float;\n"
+    "uniform vec4 u_color;\n"
+    "void main() {\n"
+    "  gl_FragColor = u_color;\n"
+    "}\n";
+
 static GLuint compile_shader(GLenum type, const char* src) {
     GLuint sh = glCreateShader(type);
     glShaderSource(sh, 1, &src, NULL);
@@ -401,7 +456,8 @@ static void* render_thread_fn(void* arg) {
     EGLContext ctx = EGL_NO_CONTEXT;
     EGLSurface surf = EGL_NO_SURFACE;
     EGLConfig cfg = NULL;
-    GLuint prog = 0, tex = 0;
+    GLuint prog = 0, wp_prog = 0, solid_prog = 0, tex = 0;
+    GLint loc_wp_tex_size = -1, loc_wp_scale = -1, loc_wp_bounds = -1, loc_solid_color = -1;
     uint32_t tex_w = 0, tex_h = 0;
 
     while (!s->quit_requested) {
@@ -456,8 +512,31 @@ static void* render_thread_fn(void* arg) {
                     glBindAttribLocation(prog, 0, "a_pos");
                     glBindAttribLocation(prog, 1, "a_uv");
                     glLinkProgram(prog);
-                    glDeleteShader(vs);
                     glDeleteShader(fs);
+
+                    GLuint sfs = compile_shader(GL_FRAGMENT_SHADER, kSharpFragSrc);
+                    wp_prog = glCreateProgram();
+                    glAttachShader(wp_prog, vs);
+                    glAttachShader(wp_prog, sfs);
+                    glBindAttribLocation(wp_prog, 0, "a_pos");
+                    glBindAttribLocation(wp_prog, 1, "a_uv");
+                    glLinkProgram(wp_prog);
+                    glDeleteShader(sfs);
+                    loc_wp_tex_size = glGetUniformLocation(wp_prog, "u_tex_size");
+                    loc_wp_scale = glGetUniformLocation(wp_prog, "u_scale");
+                    loc_wp_bounds = glGetUniformLocation(wp_prog, "u_uv_bounds");
+
+                    GLuint cfs = compile_shader(GL_FRAGMENT_SHADER, kSolidFragSrc);
+                    solid_prog = glCreateProgram();
+                    glAttachShader(solid_prog, vs);
+                    glAttachShader(solid_prog, cfs);
+                    glBindAttribLocation(solid_prog, 0, "a_pos");
+                    glBindAttribLocation(solid_prog, 1, "a_uv");
+                    glLinkProgram(solid_prog);
+                    glDeleteShader(cfs);
+                    loc_solid_color = glGetUniformLocation(solid_prog, "u_color");
+
+                    glDeleteShader(vs);
                 }
                 if (!tex) {
                     glGenTextures(1, &tex);
@@ -495,6 +574,10 @@ static void* render_thread_fn(void* arg) {
         }
 
         uint32_t fw = s->fb_w, fh = s->fb_h;
+        bool wp_open = s->wp_open;
+        int32_t wp_slide_t = s->wp_slide_t;
+        int32_t wp_sx = s->wp_src_x, wp_sy = s->wp_src_y;
+        int32_t wp_sw = s->wp_src_w, wp_sh = s->wp_src_h;
         bool need_upload = (s->fb_seq != s->gl_uploaded_seq);
         if (need_upload) {
             glBindTexture(GL_TEXTURE_2D, tex);
@@ -559,6 +642,105 @@ static void* render_thread_fn(void* arg) {
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, kPos);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, kUv);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        // Responsive GPU-Magnified Weapon Panel overlay (scales cleanly to screen size & aspect ratio,
+        // preserving exact 1:1 square weapon tiles with sharp-bilinear pixel-art upscaling!)
+        bool drew_wp = false;
+        int32_t dst_x = 0, dst_y = 0, dst_w = 0, dst_h = 0;
+        int32_t vsx = 0, vsy = 0, vsw = 0, vsh = 0;
+        if (wp_open && wp_sw >= 64 && wp_sh >= 64 && wp_slide_t > 0 && wp_prog && solid_prog) {
+            int32_t x0 = wp_sx < 0 ? 0 : wp_sx;
+            int32_t y0 = wp_sy < 0 ? 0 : wp_sy;
+            int32_t x1 = (wp_sx + wp_sw > (int32_t)fw) ? (int32_t)fw : (wp_sx + wp_sw);
+            int32_t y1 = (wp_sy + wp_sh > (int32_t)fh) ? (int32_t)fh : (wp_sy + wp_sh);
+            vsw = x1 - x0;
+            vsh = y1 - y0;
+            vsx = x0;
+            vsy = y0;
+            if (vsw >= 16 && vsh >= 16) {
+                float avail_h = (float)sh * 0.86f;
+                float avail_w = (float)sw * 0.48f;
+                float scale = fminf(avail_h / (float)wp_sh, avail_w / (float)wp_sw);
+                if (scale < 1.0f) scale = 1.0f;
+                if (scale > 3.2f) scale = 3.2f;
+
+                int32_t full_dw = (int32_t)((float)wp_sw * scale + 0.5f);
+                int32_t full_dh = (int32_t)((float)wp_sh * scale + 0.5f);
+                int32_t right_margin = sw / 72;
+                if (right_margin < 12) right_margin = 12;
+                if (right_margin > 32) right_margin = 32;
+
+                float slide_frac = (float)wp_slide_t / 65536.0f;
+                if (slide_frac < 0.0f) slide_frac = 0.0f;
+                if (slide_frac > 1.0f) slide_frac = 1.0f;
+
+                dst_w = (int32_t)((float)vsw * scale + 0.5f);
+                dst_h = (int32_t)((float)vsh * scale + 0.5f);
+                if (dst_w > full_dw) dst_w = full_dw;
+                if (dst_h > full_dh) dst_h = full_dh;
+
+                // Anchor over the game viewport's right edge so the magnified panel cleanly covers
+                // the small native panel (never showing two weapon panels side-by-side in FIT mode!)
+                int32_t margin_now = (int32_t)((float)right_margin * slide_frac + 0.5f);
+                int32_t anchor_right = vx + vw;
+                if (anchor_right > sw - margin_now) anchor_right = sw - margin_now;
+                dst_x = anchor_right - dst_w;
+                dst_y = (sh - full_dh) / 2;
+                if (dst_x < 8) dst_x = 8;
+                if (dst_y < 8) dst_y = 8;
+
+                // 1) Translucent dark backdrop scrim so magnified panel stands out over bright skies
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glViewport(0, 0, sw, sh);
+                glUseProgram(solid_prog);
+                glUniform4f(loc_solid_color, 0.03f, 0.05f, 0.08f, 0.48f * slide_frac);
+                glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, kPos);
+                glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, kUv);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+                // 2) Crisp gunmetal/gold outer frame border around the magnified Weapon Panel
+                int32_t bdr = (int32_t)(scale * 1.4f + 0.5f);
+                if (bdr < 2) bdr = 2;
+                if (bdr > 5) bdr = 5;
+                int32_t gl_by = sh - (dst_y + dst_h + bdr);
+                glViewport(dst_x - bdr, gl_by, dst_w + bdr * 2, dst_h + bdr * 2);
+                glUniform4f(loc_solid_color, 0.98f, 0.84f, 0.16f, 0.88f * slide_frac);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                glDisable(GL_BLEND);
+
+                // 3) Sharp-bilinear upscaled Weapon Panel crop
+                float u0 = (float)vsx / (float)fw;
+                float v0 = (float)vsy / (float)fh;
+                float u1 = (float)(vsx + vsw) / (float)fw;
+                float v1 = (float)(vsy + vsh) / (float)fh;
+                GLfloat wpUv[] = { u0, v1,  u1, v1,  u0, v0,  u1, v0 };
+                int32_t gl_vy = sh - (dst_y + dst_h);
+                glViewport(dst_x, gl_vy, dst_w, dst_h);
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glUseProgram(wp_prog);
+                glUniform2f(loc_wp_tex_size, (float)fw, (float)fh);
+                glUniform2f(loc_wp_scale, scale, scale);
+                glUniform4f(loc_wp_bounds,
+                            ((float)vsx + 0.5f) / (float)fw,
+                            ((float)vsy + 0.5f) / (float)fh,
+                            ((float)(vsx + vsw) - 0.5f) / (float)fw,
+                            ((float)(vsy + vsh) - 0.5f) / (float)fh);
+                glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, kPos);
+                glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, wpUv);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                drew_wp = true;
+            }
+        }
+
+        pthread_mutex_lock(&s->surf_lock);
+        s->wp_magnified = drew_wp;
+        s->wp_dst_x = dst_x; s->wp_dst_y = dst_y; s->wp_dst_w = dst_w; s->wp_dst_h = dst_h;
+        s->wp_vis_src_x = vsx; s->wp_vis_src_y = vsy; s->wp_vis_src_w = vsw; s->wp_vis_src_h = vsh;
+        pthread_mutex_unlock(&s->surf_lock);
+
         eglSwapBuffers(dpy, surf);
     }
 
@@ -566,6 +748,8 @@ static void* render_thread_fn(void* arg) {
         eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (tex) glDeleteTextures(1, &tex);
         if (prog) glDeleteProgram(prog);
+        if (wp_prog) glDeleteProgram(wp_prog);
+        if (solid_prog) glDeleteProgram(solid_prog);
         if (surf != EGL_NO_SURFACE) eglDestroySurface(dpy, surf);
         if (ctx != EGL_NO_CONTEXT) eglDestroyContext(dpy, ctx);
         eglTerminate(dpy);
@@ -856,8 +1040,42 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeGetUiState(
     if (s->ime_visible) mask |= 2;
     if (s->quit_requested) mask |= 4;
     if (s->on_main_menu) mask |= 8;
+    if (s->wp_open) mask |= 16;
+    if (s->esc_menu_open) mask |= 32;
     pthread_mutex_unlock(&s->fb_lock);
     return mask;
+}
+
+JNIEXPORT void JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeQuitMatchToMenu(
+    JNIEnv* env, jobject thiz, jlong sid) {
+    (void)env; (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s) return;
+    WAInputEvent ev = { .kind = EV_QUIT_MATCH };
+    push_event(s, ev);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeGetWeaponPanelRect(
+    JNIEnv* env, jobject thiz, jlong sid, jfloatArray outRect) {
+    (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s || !outRect) return JNI_FALSE;
+
+    pthread_mutex_lock(&s->surf_lock);
+    bool mag = s->wp_magnified;
+    int32_t dx = s->wp_dst_x, dy = s->wp_dst_y, dw = s->wp_dst_w, dh = s->wp_dst_h;
+    int32_t sx = s->wp_vis_src_x, sy = s->wp_vis_src_y, sw = s->wp_vis_src_w, sh = s->wp_vis_src_h;
+    pthread_mutex_unlock(&s->surf_lock);
+
+    if (!mag || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return JNI_FALSE;
+    jfloat rect[8] = {
+        (float)dx, (float)dy, (float)(dx + dw), (float)(dy + dh),
+        (float)sx, (float)sy, (float)(sx + sw), (float)(sy + sh)
+    };
+    (*env)->SetFloatArrayRegion(env, outRect, 0, 8, rect);
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL

@@ -153,6 +153,7 @@ typedef struct {
     uint32_t prop_count;
     // Control-specific state
     uint32_t btn_check_state; // 0=unchecked, 1=checked
+    bool btn_pressed;         // authentic BUTTON pressed/capture state
     uint32_t edit_sel_start, edit_sel_end;
     uint32_t edit_limit;
     WAListItem* lb_items;
@@ -325,6 +326,20 @@ void wa_inject_key(WAProcess* p, uint32_t vk, bool down);
 void wa_inject_char(WAProcess* p, uint32_t ch);
 void wa_dump_window_tree(WAProcess* p);
 bool wa_ui_is_point_in_edit(WAProcess* p, int32_t x, int32_t y);
+
+typedef struct {
+    bool open;
+    int32_t slide_t; // 0..0x10000 (16.16 fixed-point slide progress)
+    int32_t panel_x; // top-left X in game framebuffer pixels
+    int32_t panel_y; // top-left Y in game framebuffer pixels
+    int32_t panel_w; // native panel width in pixels
+    int32_t panel_h; // native panel height in pixels
+} WAWeaponPanelInfo;
+
+bool wa_ui_get_weapon_panel_info(WAProcess* p, WAWeaponPanelInfo* out);
+bool wa_ui_is_esc_menu_open(WAProcess* p);
+bool wa_ui_quit_match_to_menu(WAProcess* p);
+void wa_ui_sync_in_match_cursor(WAProcess* p, int32_t gx, int32_t gy);
 
 static inline uint32_t wa_arg(CpuContext* cpu, unsigned idx) {
     return mem_rd32(cpu->mem, cpu->esp + 4u * (idx + 1u));

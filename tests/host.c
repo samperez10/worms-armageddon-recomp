@@ -175,32 +175,74 @@ static void on_idle(WAProcess* p) {
                 wa_inject_mouse_button(p, 1, true, 400, 300);
             } else if (dt == 62) {
                 wa_inject_mouse_button(p, 1, false, 400, 300);
-            } else if (dt == 75) {
-                save_shot("05_weapon_panel.ppm");
-                // Close weapon panel
-                wa_inject_mouse_button(p, 1, true, 400, 300);
-            } else if (dt == 77) {
-                wa_inject_mouse_button(p, 1, false, 400, 300);
             } else if (dt == 85) {
-                // Hold Space to charge Bazooka and fire!
-                wa_inject_key(p, 0x20u, true);
+                WAWeaponPanelInfo wpi;
+                if (!wa_ui_get_weapon_panel_info(p, &wpi) || !wpi.open || wpi.panel_w < 120 || wpi.panel_h < 200) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Weapon Panel did not open or invalid dims (open=%d %dx%d)!\n",
+                            (int)wpi.open, wpi.panel_w, wpi.panel_h);
+                    exit(14);
+                }
+                printf("[WA Playtest] Weapon Panel OPEN: rect=(%d,%d %dx%d) slide=0x%x\n",
+                       wpi.panel_x, wpi.panel_y, wpi.panel_w, wpi.panel_h, wpi.slide_t);
+                fflush(stdout);
+                save_shot("05_weapon_panel.ppm");
+                // Tap Grenade slot (Row 2 = F2, Col 1 -> panel-local ~(44, 74)) by exact screen coords!
+                int32_t gx = wpi.panel_x + 44;
+                int32_t gy = wpi.panel_y + 74;
+                wa_inject_mouse_move(p, gx, gy);
+                wa_inject_mouse_button(p, 0, true, gx, gy);
+            } else if (dt == 88) {
+                WAWeaponPanelInfo wpi;
+                wa_ui_get_weapon_panel_info(p, &wpi);
+                int32_t gx = wpi.panel_x + 44;
+                int32_t gy = wpi.panel_y + 74;
+                wa_inject_mouse_button(p, 0, false, gx, gy);
             } else if (dt == 105) {
+                WAWeaponPanelInfo wpi;
+                if (wa_ui_get_weapon_panel_info(p, &wpi) && wpi.open) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Clicking Grenade in Weapon Panel did not select/close panel!\n");
+                    exit(15);
+                }
+                printf("[WA Playtest] PASS: Weapon Panel tap selected weapon & closed cleanly!\n");
+                fflush(stdout);
+            } else if (dt == 110) {
+                // Hold Space to charge & fire selected weapon!
+                wa_inject_key(p, 0x20u, true);
+            } else if (dt == 130) {
                 wa_inject_key(p, 0x20u, false);
-            } else if (dt == 145) {
+            } else if (dt == 170) {
                 save_shot("06_after_bazooka.ppm");
                 printf("[WA Playtest] Player shot fired; running through full CPU AI turn...\n");
                 fflush(stdout);
-            } else if (dt == 520) {
+            } else if (dt == 540) {
                 save_shot("07_after_ai_turn.ppm");
-                double rms = g_audio_total_samples ? sqrt(g_audio_sum_sq / (double)g_audio_total_samples) : 0.0;
-                printf("[WA Playtest] COMPLETE incl. CPU AI turn (ticks=%u, presents=%llu, audio_nonzero=%llu/%llu, rms=%.4f)\n",
-                       g_idle_ticks, (unsigned long long)p->present_count,
-                       (unsigned long long)g_audio_nonzero_samples, (unsigned long long)g_audio_total_samples, rms);
-                if (g_audio_nonzero_samples < 50000 || rms < 0.005) {
-                    fprintf(stderr, "[WA Playtest] FAIL: expected live audio output!\n");
-                    exit(3);
+                printf("[WA Playtest] Invoking wa_ui_quit_match_to_menu() to test returning to menu...\n");
+                fflush(stdout);
+                if (!wa_ui_quit_match_to_menu(p)) {
+                    fprintf(stderr, "[WA Playtest] FAIL: wa_ui_quit_match_to_menu returned false!\n");
+                    exit(16);
                 }
-                longjmp(g_exit_jmp, 1);
+            } else if (dt > 545 && g_last_w == 640 && g_last_h == 480) {
+                bool dlg_vis = false;
+                for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+                    if (p->windows[i].used && p->windows[i].is_dialog && p->windows[i].visible) { dlg_vis = true; break; }
+                }
+                if (dlg_vis) {
+                    save_shot("08_returned_to_menu.ppm");
+                    double rms = g_audio_total_samples ? sqrt(g_audio_sum_sq / (double)g_audio_total_samples) : 0.0;
+                    printf("[WA Playtest] COMPLETE incl. Weapon Panel tap + CPU AI turn + Quit-to-Menu (ticks=%u, presents=%llu, audio_nonzero=%llu/%llu, rms=%.4f)\n",
+                           g_idle_ticks, (unsigned long long)p->present_count,
+                           (unsigned long long)g_audio_nonzero_samples, (unsigned long long)g_audio_total_samples, rms);
+                    if (g_audio_nonzero_samples < 50000 || rms < 0.005) {
+                        fprintf(stderr, "[WA Playtest] FAIL: expected live audio output!\n");
+                        exit(3);
+                    }
+                    longjmp(g_exit_jmp, 1);
+                }
+            } else if (dt >= 760) {
+                fprintf(stderr, "[WA Playtest] FAIL: Did not return to 640x480 menu dialog after wa_ui_quit_match_to_menu (%ux%u)!\n",
+                        g_last_w, g_last_h);
+                exit(17);
             }
         } else if (g_idle_ticks >= 2500) {
             save_shot("03_timeout.ppm");
@@ -266,52 +308,64 @@ static void on_idle(WAProcess* p) {
         } else if (g_idle_ticks == 162) {
             wa_inject_mouse_button(p, 0, false, 158, 271);
         } else if (g_idle_ticks == 175) {
-            // Dismiss ComboBox dropdown and Esc back to Main Menu
+            // Dismiss ComboBox dropdown and click Multiplay's actual Exit button (555, 433)
+            // — overlaps Main Menu QUIT (425..563, 429..466) to prove zero click-through/bounce!
             wa_inject_mouse_button(p, 0, true, 158, 271);
         } else if (g_idle_ticks == 177) {
             wa_inject_mouse_button(p, 0, false, 158, 271);
         } else if (g_idle_ticks == 185) {
-            wa_inject_key(p, 0x1bu, true);
+            wa_inject_mouse_move(p, 555, 433);
+            wa_inject_mouse_button(p, 0, true, 555, 433);
         } else if (g_idle_ticks == 187) {
-            wa_inject_key(p, 0x1bu, false);
-        } else if (g_idle_ticks == 220) {
-            if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Multiplay to Main Menu!\n"); exit(24); }
-            printf("[WA ModesSmoke] Esc returned to Main Menu! Entering Network/Wi-Fi (197, 342)...\n"); fflush(stdout);
+            wa_inject_mouse_button(p, 0, false, 555, 433);
+        } else if (g_idle_ticks == 240) {
+            if (!has_visible_ctrl(p, 1753u) || p->quit_posted) {
+                fprintf(stderr, "[WA ModesSmoke] FAIL: Multiplay Exit button bounced or quit (mm=%d quit=%d)!\n",
+                        (int)has_visible_ctrl(p, 1753u), (int)p->quit_posted);
+                exit(24);
+            }
+            printf("[WA ModesSmoke] Multiplay Exit returned cleanly to Main Menu (zero bounce)! Entering Network/Wi-Fi (197, 342)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 197, 342);
             wa_inject_mouse_button(p, 0, true, 197, 342);
-        } else if (g_idle_ticks == 222) {
+        } else if (g_idle_ticks == 242) {
             wa_inject_mouse_button(p, 0, false, 197, 342);
-        } else if (g_idle_ticks == 258) {
+        } else if (g_idle_ticks == 278) {
             save_shot("network_screen.ppm");
             printf("[WA ModesSmoke] Clicking LAN Icon (174, 120)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 174, 120);
             wa_inject_mouse_button(p, 0, true, 174, 120);
-        } else if (g_idle_ticks == 260) {
+        } else if (g_idle_ticks == 280) {
             wa_inject_mouse_button(p, 0, false, 174, 120);
-        } else if (g_idle_ticks == 300) {
+        } else if (g_idle_ticks == 320) {
             save_shot("wifi_lan_lobby.ppm");
             wa_inject_key(p, 0x1bu, true);
-        } else if (g_idle_ticks == 302) {
+        } else if (g_idle_ticks == 322) {
             wa_inject_key(p, 0x1bu, false);
-        } else if (g_idle_ticks == 335) {
+        } else if (g_idle_ticks == 355) {
             wa_inject_key(p, 0x1bu, true);
-        } else if (g_idle_ticks == 337) {
+        } else if (g_idle_ticks == 357) {
             wa_inject_key(p, 0x1bu, false);
-        } else if (g_idle_ticks == 370) {
+        } else if (g_idle_ticks == 395) {
             if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Network to Main Menu!\n"); exit(28); }
             printf("[WA ModesSmoke] Esc returned to Main Menu! Entering Options (443, 342)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 443, 342);
             wa_inject_mouse_button(p, 0, true, 443, 342);
-        } else if (g_idle_ticks == 372) {
+        } else if (g_idle_ticks == 397) {
             wa_inject_mouse_button(p, 0, false, 443, 342);
-        } else if (g_idle_ticks == 410) {
+        } else if (g_idle_ticks == 435) {
             if (has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Options did not open\n"); exit(25); }
-            wa_inject_key(p, 0x1bu, true);
-        } else if (g_idle_ticks == 412) {
-            wa_inject_key(p, 0x1bu, false);
-        } else if (g_idle_ticks == 445) {
-            if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Options to Main Menu!\n"); exit(26); }
-            printf("[WA ModesSmoke] PASS: Navigated Single Player, Multiplay (+ComboBox text & click), Network (Wi-Fi/LAN lobby!), Options + Esc-back cleanly (presents=%llu)\n",
+            // Click Options' Back button at (549, 438) — overlaps Main Menu QUIT (425..563, 429..466)!
+            wa_inject_mouse_move(p, 549, 438);
+            wa_inject_mouse_button(p, 0, true, 549, 438);
+        } else if (g_idle_ticks == 437) {
+            wa_inject_mouse_button(p, 0, false, 549, 438);
+        } else if (g_idle_ticks == 500) {
+            if (!has_visible_ctrl(p, 1753u) || p->quit_posted) {
+                fprintf(stderr, "[WA ModesSmoke] FAIL: Options Back bounced or quit (mm=%d quit=%d)!\n",
+                        (int)has_visible_ctrl(p, 1753u), (int)p->quit_posted);
+                exit(26);
+            }
+            printf("[WA ModesSmoke] PASS: Single Player, Multiplay (+Exit button, zero bounce), Network (Wi-Fi/LAN lobby!), Options (+Back over Main Menu QUIT, zero bounce) (presents=%llu)\n",
                    (unsigned long long)p->present_count);
             fflush(stdout);
             longjmp(g_exit_jmp, 1);

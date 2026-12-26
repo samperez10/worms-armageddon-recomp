@@ -48,6 +48,7 @@ class WaQuickMenuOverlay(
         fun onFocusWorm()
         fun onSwitchWorm()
         fun onSelectFuse(seconds: Int)
+        fun onQuitToMenu()
         fun onRequestExit()
         fun onMenuDismissed()
     }
@@ -409,10 +410,14 @@ class WaQuickMenuOverlay(
         }
         fuseCard.addView(fuseRow)
         matchSection.addView(fuseCard, rowLp())
+        matchSection.addView(ActionRow("Quit to menu", danger = true) {
+            close()
+            callbacks.onQuitToMenu()
+        }.view, rowLp())
         list.addView(matchSection)
 
-        // Footer: Exit game
-        val exitRow = ActionRow("Exit game", danger = true) {
+        // Footer: Exit app
+        val exitRow = ActionRow("Exit app", danger = true) {
             close()
             callbacks.onRequestExit()
         }

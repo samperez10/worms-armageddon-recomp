@@ -72,6 +72,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val STATE_IME_VISIBLE = 2
         private const val STATE_QUIT = 4
         private const val STATE_ON_MAIN_MENU = 8
+        private const val STATE_WEAPON_PANEL_OPEN = 16
+        private const val STATE_ESC_MENU_OPEN = 32
     }
 
     private external fun nativeStartGame(
@@ -102,9 +104,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeGetUiState(sid: Long): Int
     private external fun nativeGetLogoRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeGetViewportRect(sid: Long, outRect: FloatArray): Boolean
+    private external fun nativeGetWeaponPanelRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeIsPointInEditField(sid: Long, gx: Int, gy: Int): Boolean
     private external fun nativeGetLastError(sid: Long): String?
     private external fun nativeRequestQuit(sid: Long)
+    private external fun nativeQuitMatchToMenu(sid: Long)
     private external fun nativeShutdown()
 
     private lateinit var rootFrame: FrameLayout
@@ -124,10 +128,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var pollingActive = false
     private val logoRectBuf = FloatArray(4)
     private val vpRectBuf = FloatArray(4)
+    private val wpRectBuf = FloatArray(8)
     private var backCallback: OnBackInvokedCallback? = null
     private var exitDialog: AlertDialog? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var weaponPanelOpen = false
+    private var escMenuOpen = false
     private var userPannedCamera = false
 
     // Virtual stick / hardware gamepad edge-triggered directional state
@@ -187,15 +193,35 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (nowInMatch != inMatch) {
                     inMatch = nowInMatch
                     weaponPanelOpen = false
+                    escMenuOpen = false
                     userPannedCamera = false
                     touchHud.inMatch = nowInMatch
                     touchHud.weaponPanelOpen = false
+                    touchHud.escMenuOpen = false
                     updateMatchControlsVisibility()
                     syncQuickMenuState()
+                }
+                val nowWpOpen = nowInMatch && ((mask and STATE_WEAPON_PANEL_OPEN) != 0)
+                if (nowWpOpen != weaponPanelOpen) {
+                    weaponPanelOpen = nowWpOpen
+                    touchHud.weaponPanelOpen = nowWpOpen
+                    updateMatchControlsVisibility()
+                }
+                val nowEscOpen = nowInMatch && ((mask and STATE_ESC_MENU_OPEN) != 0)
+                if (nowEscOpen != escMenuOpen) {
+                    escMenuOpen = nowEscOpen
+                    touchHud.escMenuOpen = nowEscOpen
+                    updateMatchControlsVisibility()
+                }
+                if (nowWpOpen) {
+                    if (nativeGetWeaponPanelRect(sessionId, wpRectBuf)) {
+                        touchHud.updateWeaponPanelRect(wpRectBuf[0], wpRectBuf[1], wpRectBuf[2], wpRectBuf[3])
+                    }
                 }
                 val nowOnMainMenu = !nowInMatch && ((mask and STATE_ON_MAIN_MENU) != 0)
                 if (nowOnMainMenu != onMainMenu) {
                     onMainMenu = nowOnMainMenu
+                    lastTapMs = 0L
                     touchHud.onMainMenu = nowOnMainMenu
                 }
                 if (nowOnMainMenu) {
@@ -212,7 +238,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     if (wantIme) showSoftKeyboard() else hideSoftKeyboard()
                 }
             }
-            uiHandler.postDelayed(this, 100L)
+            uiHandler.postDelayed(this, 60L)
         }
     }
 
@@ -341,6 +367,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     currentFuse = seconds.coerceIn(1, 5)
                     tapKey('0'.code + currentFuse)
                 }
+                override fun onQuitToMenu() {
+                    showQuitToMenuConfirmation()
+                }
                 override fun onRequestExit() {
                     showExitConfirmation()
                 }
@@ -386,15 +415,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun updateMatchControlsVisibility() {
-        val show = inMatch && hudEnabled
+        val show = inMatch && hudEnabled && !weaponPanelOpen && !escMenuOpen
         leftStickPad.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) releaseAllStickKeys()
     }
 
     private fun toggleWeaponPanelInternal() {
         if (sessionId == 0L) return
-        weaponPanelOpen = !weaponPanelOpen
-        touchHud.weaponPanelOpen = weaponPanelOpen
+        touchHud.releaseAllHeldKeys()
         val packed = nativeGetFramebufferSize(sessionId)
         val cx = ((packed ushr 16) and 0xFFFF) / 2
         val cy = (packed and 0xFFFF) / 2
@@ -402,6 +430,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         uiHandler.postDelayed({
             if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_RIGHT, false, cx, cy)
         }, 45L)
+    }
+
+    private fun mapWeaponPanelPoint(sx: Float, sy: Float): Pair<Int, Int>? {
+        if (sessionId == 0L) return null
+        if (!nativeGetWeaponPanelRect(sessionId, wpRectBuf)) return null
+        val dstL = wpRectBuf[0]; val dstT = wpRectBuf[1]
+        val dstR = wpRectBuf[2]; val dstB = wpRectBuf[3]
+        val srcL = wpRectBuf[4]; val srcT = wpRectBuf[5]
+        val srcR = wpRectBuf[6]; val srcB = wpRectBuf[7]
+        val dstW = dstR - dstL; val dstH = dstB - dstT
+        val srcW = srcR - srcL; val srcH = srcB - srcT
+        if (dstW <= 1f || dstH <= 1f || srcW <= 1f || srcH <= 1f) return null
+        if (sx < dstL || sx > dstR || sy < dstT || sy > dstB) return null
+        val nx = ((sx - dstL) / dstW).coerceIn(0f, 1f)
+        val ny = ((sy - dstT) / dstH).coerceIn(0f, 1f)
+        val gx = (srcL + nx * (srcW - 1f)).roundToInt()
+        val gy = (srcT + ny * (srcH - 1f)).roundToInt()
+        return gx to gy
     }
 
     private fun refocusActiveWorm() {
@@ -635,8 +681,95 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             return true
         }
 
-        // ---- LIVE MATCH TOUCH: drift-free 1-finger camera pan + tap target/weapon + double-tap VK_HOME ----
+        // ---- LIVE MATCH TOUCH: magnified Weapon Panel selection OR drift-free camera pan + double-tap VK_HOME ----
         if (inMatch) {
+            if (weaponPanelOpen) {
+                when (action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        activePointerId = event.getPointerId(0)
+                        touchDownX = event.x
+                        touchDownY = event.y
+                        touchDownMs = SystemClock.uptimeMillis()
+                        touchIsPanning = false
+                        // Live hover preview: immediately snap WA's red Weapon Panel cursor to the touched slot
+                        mapWeaponPanelPoint(event.x, event.y)?.let { (gx, gy) ->
+                            nativeSendMouseMove(sessionId, gx, gy)
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val idx = event.findPointerIndex(activePointerId)
+                        if (idx >= 0) {
+                            mapWeaponPanelPoint(event.getX(idx), event.getY(idx))?.let { (gx, gy) ->
+                                nativeSendMouseMove(sessionId, gx, gy)
+                            }
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val idx = event.findPointerIndex(activePointerId)
+                        if (idx >= 0 && action == MotionEvent.ACTION_UP) {
+                            val sx = event.getX(idx)
+                            val sy = event.getY(idx)
+                            val mapped = mapWeaponPanelPoint(sx, sy)
+                            if (mapped != null) {
+                                val (gx, gy) = mapped
+                                surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                nativeSendMouseMove(sessionId, gx, gy)
+                                nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
+                                uiHandler.postDelayed({
+                                    if (sessionId != 0L) {
+                                        nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                                    }
+                                }, 45L)
+                            } else {
+                                // Tapping the dimmed battlefield outside the magnified Weapon Panel cleanly dismisses it
+                                toggleWeaponPanelInternal()
+                            }
+                        }
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                        touchIsPanning = false
+                        return true
+                    }
+                }
+                return true
+            }
+
+            if (escMenuOpen) {
+                // Direct 1-tap selection on WA's native in-match Esc Pause / Surrender menu
+                when (action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        activePointerId = event.getPointerId(0)
+                        val (gx, gy) = mapPoint(event.x, event.y)
+                        nativeSendMouseMove(sessionId, gx, gy)
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val idx = event.findPointerIndex(activePointerId)
+                        if (idx >= 0) {
+                            val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
+                            nativeSendMouseMove(sessionId, gx, gy)
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val idx = event.findPointerIndex(activePointerId)
+                        if (idx >= 0 && action == MotionEvent.ACTION_UP) {
+                            val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
+                            surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            nativeSendMouseMove(sessionId, gx, gy)
+                            nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
+                            uiHandler.postDelayed({
+                                if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                            }, 45L)
+                        }
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                        return true
+                    }
+                }
+                return true
+            }
+
             when (action) {
                 MotionEvent.ACTION_DOWN -> {
                     activePointerId = event.getPointerId(0)
@@ -653,7 +786,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         val cy = event.getY(idx)
                         val dx = cx - touchDownX
                         val dy = cy - touchDownY
-                        if (!weaponPanelOpen && (touchIsPanning || hypot(dx, dy) > 14f * density)) {
+                        if (touchIsPanning || hypot(dx, dy) > 14f * density) {
                             touchIsPanning = true
                             sendRelativeCameraPan(dx, dy)
                         }
@@ -671,7 +804,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         } else {
                             val now = SystemClock.uptimeMillis()
                             val dblDist = hypot(sx - lastTapX, sy - lastTapY)
-                            val isDoubleTap = !weaponPanelOpen && (now - lastTapMs) < 300L && dblDist < 36f * density
+                            val isDoubleTap = (now - lastTapMs) < 300L && dblDist < 36f * density
                             lastTapMs = now
                             lastTapX = sx
                             lastTapY = sy
@@ -684,16 +817,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                                 val (gx, gy) = mapPoint(sx, sy)
                                 nativeSendMouseMove(sessionId, gx, gy)
                                 nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
-                                val wasWeaponOpen = weaponPanelOpen
                                 uiHandler.postDelayed({
                                     if (sessionId != 0L) {
                                         nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
                                         // Re-center cursor after tap so edge taps NEVER cause camera drift!
                                         uiHandler.postDelayed({ recenterCameraCursor() }, 45L)
-                                    }
-                                    if (wasWeaponOpen) {
-                                        weaponPanelOpen = false
-                                        touchHud.weaponPanelOpen = false
                                     }
                                 }, 45L)
                             }
@@ -879,6 +1007,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             hideSoftKeyboard()
             return
         }
+        if (weaponPanelOpen) {
+            toggleWeaponPanelInternal()
+            return
+        }
         if (inMatch || !onMainMenu) {
             tapKey(TouchHudView.VK_ESCAPE)
             return
@@ -886,18 +1018,47 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         showExitConfirmation()
     }
 
-    private fun showExitConfirmation() {
+    private fun showQuitToMenuConfirmation() {
+        if (!inMatch || sessionId == 0L) return
         if (exitDialog?.isShowing == true) return
         exitDialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Quit to Main Menu?")
+            .setMessage("End the current match and return to the Worms Armageddon menu?")
+            .setPositiveButton("Quit to Menu") { _, _ ->
+                if (sessionId != 0L) {
+                    touchHud.releaseAllHeldKeys()
+                    releaseAllStickKeys()
+                    nativeQuitMatchToMenu(sessionId)
+                }
+                applyImmersiveFullscreen()
+            }
+            .setNegativeButton("Stay in Match") { _, _ -> applyImmersiveFullscreen() }
+            .setOnDismissListener { applyImmersiveFullscreen() }
+            .show()
+    }
+
+    private fun showExitConfirmation() {
+        if (exitDialog?.isShowing == true) return
+        val builder = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Exit Worms Armageddon?")
             .setMessage("Your teams, settings, and progress are saved automatically.")
-            .setPositiveButton("Exit") { _, _ ->
+            .setPositiveButton("Exit App") { _, _ ->
                 if (sessionId != 0L) nativeRequestQuit(sessionId)
                 finish()
             }
             .setNegativeButton("Cancel") { _, _ -> applyImmersiveFullscreen() }
             .setOnDismissListener { applyImmersiveFullscreen() }
-            .show()
+        if (inMatch && sessionId != 0L) {
+            builder.setNeutralButton("Quit to Menu") { _, _ ->
+                if (sessionId != 0L) {
+                    touchHud.releaseAllHeldKeys()
+                    releaseAllStickKeys()
+                    nativeQuitMatchToMenu(sessionId)
+                }
+                applyImmersiveFullscreen()
+            }
+        }
+        exitDialog = builder.show()
     }
 
     private fun pushDisplayOpts() {
