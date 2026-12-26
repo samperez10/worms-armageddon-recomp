@@ -1,14 +1,50 @@
-# Worms Armageddon (Android ARM64 Static Recompilation)
+# Worms Armageddon for Android
 
-Static x86-to-C recompilation and native **Android ARM64 (`arm64-v8a`)** port of **Worms Armageddon v3.8.1 (GOG)**.
+Native **Android ARM64** port of **Worms Armageddon v3.8.1**, built for smooth touch and controller play with original pixel-art graphics, full lossless audio, offline hotseat, and local **Wi-Fi / LAN** multiplayer.
 
-## Highlights
-- **100% Static Recompilation:** All `13,130` functions (`673,645` x86 instructions) lifted to C with `550/550` SIMD sites verified bit-exact against Unicorn.
-- **Zero Quality Loss:** Exact original `640×480` frontend and `800×600` (plus `1024×576` / `1280×720` widescreen) OpenGL software palette rendering, and **100% lossless FLAC** audio streaming decoded on the fly via `miniaudio`.
-- **Full Touch Controls:**
-  - **Menus:** Direct tap/drag/double-tap, two-finger right-click, auto-IME soft keyboard for team/worm/scheme inputs, and native Android Back gesture support.
-  - **In-Match HUD (auto-appears during battles):** Independent multi-touch Walk/Aim D-Pad, hold-to-charge **FIRE**, **JUMP** (double-tap for high jump), **FLIP** (backflip), **WPN** (weapon panel toggle + direct tap selection), **WORM** switch (`Tab`), **FUSE** timer (`1s–5s`), **TAP/PAN** camera toggle (plus two-finger drag camera pan), and **MENU** (`Esc`).
-- **Zero-Extraction Packaging:** Streams retail assets directly from the APK via `AAssetManager` + `funopen` with copy-on-write persistent saves (`wa_save/`).
+> **[Download Latest Android APK (`arm64-v8a`)](https://github.com/samperez10/worms-armageddon-recomp/releases/tag/latest-apk)**
 
-## Download
-Grab the latest signed Android ARM64 APK from the [latest-apk release](https://github.com/samperez10/worms-armageddon-recomp/releases/tag/latest-apk).
+---
+
+## Sneak Peek
+
+*Screenshots coming soon.*
+
+---
+
+## Features
+
+- **Original Visuals & Lossless Audio:** Crisp pixel-art rendering with automatic `16:9` widescreen (`1024×576`) in matches, `FIT` / `FILL` display modes, and lossless soundtrack and voicebanks.
+- **Full Game Modes:** Quickstart, Single Player Missions, Deathmatch, Training, Pass-and-Play Hotseat, Custom Teams & Schemes, and **Wi-Fi / LAN** multiplayer (host a LAN room or join directly by Wi-Fi IP).
+- **Modern Touch & Controller Support:** Responsive analog stick for walking and aiming, clean vector action orbs, magnified Weapon Panel for easy tapping, and Bluetooth / USB gamepad support.
+- **Quick Menu:** Right-edge drawer for `FIT / FILL` display mode, instant audio mute, touch controls toggle, tap-to-copy Wi-Fi IP, focus worm, grenade fuse (`1s–5s`), pause/match menu, and one-tap **Quit to menu**.
+- **Automatic Saves:** Teams, settings, schemes, and mission progress save automatically on-device with no manual setup or extraction.
+
+---
+
+## Controls
+
+### Menus
+- **Tap** to select buttons and fields (soft keyboard opens automatically on text inputs).
+- **Long-press** or **two-finger tap** to right-click (remove teams or adjust options).
+- **Android Back** navigates back through menus or prompts to exit.
+
+### In-Match
+- **Left Analog Stick:** Walk (`◀ ▶`) and aim (`▲ ▼`).
+- **Action Orbs:** **Fire** (hold to charge), **Weapons** (Grenade icon), **Jump** (double-tap for high jump), **Backflip**.
+- **Weapon Panel:** Opens magnified to fit your screen; glide to preview, tap to equip, or tap outside / `✕` to close.
+- **Camera:** Drag with one finger to pan around the map; **double-tap** to snap back to your active worm.
+
+---
+
+## Download & Install
+
+1. Download **`worms-armageddon-arm64.apk`** from the [latest release](https://github.com/samperez10/worms-armageddon-recomp/releases/tag/latest-apk).
+2. Install on any **Android ARM64 (`arm64-v8a`)** device (Android 8.0+).
+3. Launch and play — no extra files or emulators required.
+
+---
+
+## Tags
+
+`worms-armageddon` `worms-armageddon-android` `worms-android` `android-port` `arm64` `static-recompilation` `classic-pc-games` `turn-based-strategy` `artillery-game` `wifi-multiplayer` `lan-multiplayer` `local-multiplayer` `touch-controls` `gamepad-support` `retrogaming` `team17`
