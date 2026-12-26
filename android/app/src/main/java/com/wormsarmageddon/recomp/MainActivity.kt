@@ -81,6 +81,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeSetPaused(sid: Long, paused: Boolean)
     private external fun nativeSetDisplayOptions(sid: Long, aspectFill: Boolean, linearFilter: Boolean, muted: Boolean)
     private external fun nativeSetResolution(sid: Long, w: Int, h: Int)
+    private external fun nativeGetFramebufferSize(sid: Long): Int
     private external fun nativeMapTouch(sid: Long, sx: Float, sy: Float): Int
     private external fun nativeSendMouseMove(sid: Long, gx: Int, gy: Int)
     private external fun nativeSendMouseButton(sid: Long, btn: Int, down: Boolean, gx: Int, gy: Int)
@@ -91,6 +92,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeGetLogoRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeGetLastError(sid: Long): String?
     private external fun nativeRequestQuit(sid: Long)
+    private external fun nativeShutdown()
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var surfaceView: GameSurfaceView
@@ -115,6 +117,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var twoFingerDownMs = 0L
     private var twoFingerStartX = 0f
     private var twoFingerStartY = 0f
+    private var panStartX = 0f
+    private var panStartY = 0f
     private var lastTapMs = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
@@ -218,8 +222,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 }
                 override fun onToggleWeaponPanel() {
                     if (sessionId == 0L) return
-                    val cx = resW / 2
-                    val cy = resH / 2
+                    val packed = nativeGetFramebufferSize(sessionId)
+                    val cx = ((packed ushr 16) and 0xFFFF) / 2
+                    val cy = (packed and 0xFFFF) / 2
                     nativeSendMouseButton(sessionId, BTN_RIGHT, true, cx, cy)
                     uiHandler.postDelayed({
                         if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_RIGHT, false, cx, cy)
@@ -278,12 +283,37 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         return gx to gy
     }
 
+    private fun sendRelativeCameraPan(dx: Float, dy: Float) {
+        val packed = nativeGetFramebufferSize(sessionId)
+        val fw = ((packed ushr 16) and 0xFFFF).coerceAtLeast(640)
+        val fh = (packed and 0xFFFF).coerceAtLeast(480)
+        val deadzone = 18f * resources.displayMetrics.density
+        val gx = when {
+            dx > deadzone -> fw - 4
+            dx < -deadzone -> 4
+            else -> fw / 2
+        }
+        val gy = when {
+            dy > deadzone -> fh - 4
+            dy < -deadzone -> 4
+            else -> fh / 2
+        }
+        nativeSendMouseMove(sessionId, gx, gy)
+    }
+
+    private fun recenterCameraCursor() {
+        val packed = nativeGetFramebufferSize(sessionId)
+        val fw = ((packed ushr 16) and 0xFFFF).coerceAtLeast(640)
+        val fh = (packed and 0xFFFF).coerceAtLeast(480)
+        nativeSendMouseMove(sessionId, fw / 2, fh / 2)
+    }
+
     private fun handleSurfaceTouch(event: MotionEvent): Boolean {
         if (!nativeLoaded || !gameStarted || sessionId == 0L) return false
         val action = event.actionMasked
 
         // Two-finger gestures: quick 2-finger tap = right-click (weapon panel / context);
-        // 2-finger drag = smooth camera pan!
+        // 2-finger drag = smooth relative edge camera pan (re-centers on release)!
         if (event.pointerCount >= 2) {
             if (!twoFingerGesture) {
                 twoFingerGesture = true
@@ -298,8 +328,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             } else if (action == MotionEvent.ACTION_MOVE) {
                 val mx = (event.getX(0) + event.getX(1)) * 0.5f
                 val my = (event.getY(0) + event.getY(1)) * 0.5f
-                val (gx, gy) = mapPoint(mx, my)
-                nativeSendMouseMove(sessionId, gx, gy)
+                if (inMatch) {
+                    sendRelativeCameraPan(mx - twoFingerStartX, my - twoFingerStartY)
+                } else {
+                    val (gx, gy) = mapPoint(mx, my)
+                    nativeSendMouseMove(sessionId, gx, gy)
+                }
             } else if (action == MotionEvent.ACTION_POINTER_UP && event.pointerCount == 2) {
                 val mx = (event.getX(0) + event.getX(1)) * 0.5f
                 val my = (event.getY(0) + event.getY(1)) * 0.5f
@@ -311,6 +345,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     uiHandler.postDelayed({
                         if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_RIGHT, false, gx, gy)
                     }, 45L)
+                } else if (inMatch) {
+                    recenterCameraCursor()
                 }
             }
             return true
@@ -319,6 +355,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (twoFingerGesture) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 twoFingerGesture = false
+                if (inMatch) recenterCameraCursor()
             }
             return true
         }
@@ -329,12 +366,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 activePointerId = pid
                 val sx = event.x
                 val sy = event.y
-                val (gx, gy) = mapPoint(sx, sy)
-                nativeSendMouseMove(sessionId, gx, gy)
                 if (inMatch && camPanMode) {
-                    // Camera pan mode: drag glides cursor without clicking
+                    panStartX = sx
+                    panStartY = sy
                     return true
                 }
+                val (gx, gy) = mapPoint(sx, sy)
+                nativeSendMouseMove(sessionId, gx, gy)
                 val now = SystemClock.uptimeMillis()
                 val dblDist = hypot(sx - lastTapX, sy - lastTapY)
                 val isDoubleTap = !inMatch && (now - lastTapMs) < 300L && dblDist < 32f * resources.displayMetrics.density
@@ -351,14 +389,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             MotionEvent.ACTION_MOVE -> {
                 val idx = event.findPointerIndex(activePointerId)
                 if (idx >= 0) {
-                    val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
-                    nativeSendMouseMove(sessionId, gx, gy)
+                    if (inMatch && camPanMode) {
+                        sendRelativeCameraPan(event.getX(idx) - panStartX, event.getY(idx) - panStartY)
+                    } else {
+                        val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
+                        nativeSendMouseMove(sessionId, gx, gy)
+                    }
                 }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val idx = event.findPointerIndex(activePointerId)
-                if (idx >= 0 && !(inMatch && camPanMode)) {
+                if (inMatch && camPanMode) {
+                    recenterCameraCursor()
+                } else if (idx >= 0) {
                     val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
                     nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
                 }
@@ -500,11 +544,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         val opRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for ((lbl, alpha) in listOf("45%" to 0.45f, "72%" to 0.72f, "90%" to 0.90f)) {
+            val active = kotlin.math.abs(hudAlpha - alpha) < 0.05f
             opRow.addView(Button(this).apply {
-                text = lbl
+                text = if (active) "* $lbl" else lbl
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
                     hudAlpha = alpha; touchHud.hudAlpha = alpha; savePrefs()
+                    settingsDialog?.dismiss()
+                    openSettingsDialog()
                 }
             })
         }
@@ -519,7 +566,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         })
 
         val scroll = ScrollView(this).apply { addView(box) }
-        settingsDialog = AlertDialog.Builder(this)
+        settingsDialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Worms Armageddon Settings")
             .setView(scroll)
             .setPositiveButton("Done") { _, _ -> applyImmersiveFullscreen() }
@@ -640,8 +687,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallback != null) {
             onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback!!)
         }
-        if (isFinishing && nativeLoaded && sessionId != 0L) {
-            nativeRequestQuit(sessionId)
+        if (isFinishing && nativeLoaded) {
+            if (sessionId != 0L) nativeRequestQuit(sessionId)
+            nativeShutdown()
+            sessionId = 0L
+            gameStarted = false
         }
         super.onDestroy()
     }

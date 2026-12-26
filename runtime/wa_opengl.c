@@ -25,14 +25,26 @@ static void upload_gl_rect(WAProcess* p, uint32_t xoff, uint32_t yoff, uint32_t 
         fflush(stdout);
     }
     const uint8_t* src = p->cpu.mem + pixels;
-    for (uint32_t y = 0; y < h && yoff + y < p->gl_tex_h; y++) {
+    uint32_t copy_w = (xoff < p->gl_tex_w) ? ((xoff + w <= p->gl_tex_w) ? w : (p->gl_tex_w - xoff)) : 0;
+    uint32_t copy_h = (yoff < p->gl_tex_h) ? ((yoff + h <= p->gl_tex_h) ? h : (p->gl_tex_h - yoff)) : 0;
+
+    // Fast path (~10x faster): GL_BGRA u8 on little-endian is already native 0xAARRGGBB uint32_t!
+    if (fmt == 0x80e1u && type == 0x1401u) {
+        size_t row_bytes = (size_t)copy_w * 4u;
+        for (uint32_t y = 0; y < copy_h; y++) {
+            uint32_t* dst_row = p->gl_tex_rgba + (size_t)(yoff + y) * p->gl_tex_w + xoff;
+            const uint8_t* src_row = src + (size_t)y * (size_t)w * 4u;
+            memcpy(dst_row, src_row, row_bytes);
+        }
+        p->fb_dirty = true;
+        return;
+    }
+
+    for (uint32_t y = 0; y < copy_h; y++) {
         uint32_t* dst_row = p->gl_tex_rgba + (size_t)(yoff + y) * p->gl_tex_w + xoff;
-        for (uint32_t x = 0; x < w && xoff + x < p->gl_tex_w; x++) {
+        for (uint32_t x = 0; x < copy_w; x++) {
             uint32_t argb = 0xff000000u;
-            if (fmt == 0x80e1u) { // GL_BGRA
-                const uint8_t* px = src + ((size_t)y * w + x) * 4u;
-                argb = 0xff000000u | ((uint32_t)px[2] << 16) | ((uint32_t)px[1] << 8) | px[0];
-            } else if (fmt == 0x1908u) { // GL_RGBA
+            if (fmt == 0x1908u) { // GL_RGBA
                 const uint8_t* px = src + ((size_t)y * w + x) * 4u;
                 argb = 0xff000000u | ((uint32_t)px[0] << 16) | ((uint32_t)px[1] << 8) | px[2];
             } else if (fmt == 0x1907u && type == 0x1401u) { // GL_RGB u8
@@ -78,13 +90,17 @@ bool wa_opengl_call(WAProcess* p, const char* name) {
     }
     if (!strcmp(name, "glGetString")) {
         uint32_t pname = wa_arg(c, 0);
+        int idx = 0;
         const char* s = "1.1.0";
-        if (pname == 0x1f00u) s = "WA-Recomp";
-        else if (pname == 0x1f01u) s = "OpenGL 1.1 Software";
-        else if (pname == 0x1f03u) s = "";
-        uint32_t va = wa_heap_alloc(p, (uint32_t)strlen(s) + 1, false);
-        strcpy((char*)(c->mem + va), s);
-        wa_ret(c, 1, va);
+        if (pname == 0x1f00u) { idx = 1; s = "WA-Recomp"; }
+        else if (pname == 0x1f01u) { idx = 2; s = "OpenGL 1.1 Software"; }
+        else if (pname == 0x1f03u) { idx = 3; s = ""; }
+        if (!p->gl_str_va[idx]) {
+            uint32_t va = wa_heap_alloc(p, (uint32_t)strlen(s) + 1u, false);
+            strcpy((char*)(c->mem + va), s);
+            p->gl_str_va[idx] = va;
+        }
+        wa_ret(c, 1, p->gl_str_va[idx]);
         return true;
     }
     if (!strcmp(name, "glGetError")) { wa_ret(c, 0, 0); return true; }

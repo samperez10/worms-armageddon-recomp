@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "WARecomp", __VA_ARGS__)
@@ -65,13 +66,19 @@ typedef struct {
     pthread_mutex_t ev_lock;
     WAInputEvent ev_q[WA_EV_QUEUE_CAP];
     uint32_t ev_head, ev_tail, ev_count;
+    bool presented_since_idle;
 
-    // Shared RGBA framebuffer (game thread -> render thread)
+    // Zero-copy ping-pong framebuffer + event-driven condvar (game thread -> render thread)
     pthread_mutex_t fb_lock;
-    uint32_t* fb_copy;
+    pthread_cond_t render_cond;
+    uint32_t* fb_back;     // owned by game thread during copy, swapped with fb_front
+    uint32_t* fb_front;    // owned by render thread during glTexSubImage2D
+    size_t fb_back_cap;
+    size_t fb_front_cap;
     uint32_t fb_w, fb_h;
     uint64_t fb_seq;
     uint64_t gl_uploaded_seq;
+    bool render_dirty;     // set on display options / surface resize / new frame
     bool in_match;
     bool ime_visible;
     bool on_main_menu;
@@ -94,6 +101,13 @@ typedef struct {
 static WAAndroidSession* g_sess = NULL;
 static pthread_mutex_t g_sess_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static void signal_render(WAAndroidSession* s, bool mark_dirty) {
+    pthread_mutex_lock(&s->fb_lock);
+    if (mark_dirty) s->render_dirty = true;
+    pthread_cond_signal(&s->render_cond);
+    pthread_mutex_unlock(&s->fb_lock);
+}
+
 void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* message) {
     uint32_t ret = mem_rd32(ctx->mem, ctx->esp);
     LOGE("UNIMPLEMENTED va=0x%08x esp=0x%08x ret=0x%08x: %s",
@@ -104,6 +118,7 @@ void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* message) {
         snprintf(s->last_error, sizeof(s->last_error),
                  "Unimplemented at 0x%08x: %s", va, message ? message : "unknown");
         s->quit_requested = true;
+        signal_render(s, true);
         longjmp(s->exit_jb, 1);
     }
     _exit(2);
@@ -133,7 +148,7 @@ static void push_event(WAAndroidSession* s, WAInputEvent ev) {
     pthread_mutex_unlock(&s->ev_lock);
 }
 
-static void drain_events(WAAndroidSession* s) {
+static uint32_t drain_events(WAAndroidSession* s) {
     WAInputEvent local[64];
     uint32_t n = 0;
     pthread_mutex_lock(&s->ev_lock);
@@ -174,6 +189,7 @@ static void drain_events(WAAndroidSession* s) {
                 break;
         }
     }
+    return n;
 }
 
 static bool detect_in_match(WAProcess* p, uint32_t w, uint32_t h) {
@@ -203,28 +219,41 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     WAAndroidSession* s = (WAAndroidSession*)p->host_userdata;
     if (!s || !rgba || w == 0 || h == 0) return;
 
+    size_t bytes = (size_t)w * (size_t)h * sizeof(uint32_t);
+    if (bytes > s->fb_back_cap) {
+        free(s->fb_back);
+        s->fb_back = (uint32_t*)malloc(bytes);
+        s->fb_back_cap = s->fb_back ? bytes : 0;
+    }
+    if (!s->fb_back) return;
+    memcpy(s->fb_back, rgba, bytes);
+
     bool in_match_now = detect_in_match(p, w, h);
     int32_t lx = 0, ly = 0, lw = 0, lh = 0;
     bool on_mm = detect_main_menu_logo(p, in_match_now, &lx, &ly, &lw, &lh);
 
+    // Zero-copy pointer swap with render thread + condvar wake
     pthread_mutex_lock(&s->fb_lock);
-    if (s->fb_w != w || s->fb_h != h || !s->fb_copy) {
-        free(s->fb_copy);
-        s->fb_copy = (uint32_t*)malloc((size_t)w * (size_t)h * sizeof(uint32_t));
-        s->fb_w = w;
-        s->fb_h = h;
-    }
-    if (s->fb_copy) {
-        memcpy(s->fb_copy, rgba, (size_t)w * (size_t)h * sizeof(uint32_t));
-        s->fb_seq++;
-    }
+    uint32_t* tmp = s->fb_front;
+    size_t tmp_cap = s->fb_front_cap;
+    s->fb_front = s->fb_back;
+    s->fb_front_cap = s->fb_back_cap;
+    s->fb_back = tmp;
+    s->fb_back_cap = tmp_cap;
+    s->fb_w = w;
+    s->fb_h = h;
+    s->fb_seq++;
+    s->render_dirty = true;
     s->in_match = in_match_now;
     s->ime_visible = p->ime_visible;
     s->on_main_menu = on_mm;
     if (on_mm) {
         s->logo_x = lx; s->logo_y = ly; s->logo_w = lw; s->logo_h = lh;
     }
+    pthread_cond_signal(&s->render_cond);
     pthread_mutex_unlock(&s->fb_lock);
+
+    s->presented_since_idle = true;
 }
 
 static void on_game_ime(WAProcess* p, bool show, const char* text) {
@@ -241,7 +270,7 @@ static void on_game_idle(WAProcess* p) {
     if (!s) return;
     p->audio_muted = s->muted;
     p->audio_paused = s->paused;
-    drain_events(s);
+    uint32_t handled = drain_events(s);
     if (s->quit_requested) {
         p->quit_posted = true;
         longjmp(s->exit_jb, 1);
@@ -252,7 +281,16 @@ static void on_game_idle(WAProcess* p) {
         drain_events(s);
     }
     p->audio_paused = false;
-    usleep(2000);
+
+    // Adaptive sleep: zero latency after input or active frame; cool low-CPU sleep when idle on menus
+    if (handled == 0) {
+        if (s->presented_since_idle) {
+            s->presented_since_idle = false;
+            usleep(s->in_match ? 1000 : 2500);
+        } else {
+            usleep(s->in_match ? 1500 : 5000);
+        }
+    }
 }
 
 static void* game_thread_fn(void* arg) {
@@ -265,14 +303,15 @@ static void* game_thread_fn(void* arg) {
         s->arena = NULL;
         snprintf(s->last_error, sizeof(s->last_error), "Failed to allocate guest memory arena");
         s->quit_requested = true;
+        signal_render(s, true);
         return NULL;
     }
 
-    // Load WA.exe mapped image from APK assets/wa/exe/image.bin
     AAsset* img = AAssetManager_open(s->asset_mgr, "wa/exe/image.bin", AASSET_MODE_STREAMING);
     if (!img) {
         snprintf(s->last_error, sizeof(s->last_error), "Missing APK asset wa/exe/image.bin");
         s->quit_requested = true;
+        signal_render(s, true);
         return NULL;
     }
     size_t got = 0;
@@ -285,6 +324,7 @@ static void* game_thread_fn(void* arg) {
     if (got != WA_EXE_IMAGE_SIZE) {
         snprintf(s->last_error, sizeof(s->last_error), "Truncated wa/exe/image.bin (%zu/%u)", got, (unsigned)WA_EXE_IMAGE_SIZE);
         s->quit_requested = true;
+        signal_render(s, true);
         return NULL;
     }
 
@@ -310,10 +350,11 @@ static void* game_thread_fn(void* arg) {
     munmap(s->arena, WA_ARENA_SIZE);
     s->arena = NULL;
     s->quit_requested = true;
+    signal_render(s, true);
     return NULL;
 }
 
-// ---------------- GLES2 Fullscreen Presenter Thread ----------------
+// ---------------- Event-Driven Zero-Copy GLES2 Presenter Thread ----------------
 static const char* kVertSrc =
     "attribute vec2 a_pos;\n"
     "attribute vec2 a_uv;\n"
@@ -347,8 +388,6 @@ static void* render_thread_fn(void* arg) {
     EGLConfig cfg = NULL;
     GLuint prog = 0, tex = 0;
     uint32_t tex_w = 0, tex_h = 0;
-    uint32_t* staging = NULL;
-    size_t staging_cap = 0;
 
     while (!s->quit_requested) {
         ANativeWindow* new_win = NULL;
@@ -412,67 +451,63 @@ static void* render_thread_fn(void* arg) {
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
                 }
                 tex_w = tex_h = 0;
+                pthread_mutex_lock(&s->fb_lock);
                 s->gl_uploaded_seq = 0;
+                s->render_dirty = true;
+                pthread_mutex_unlock(&s->fb_lock);
             }
         } else if (new_win) {
             ANativeWindow_release(new_win);
         }
 
-        if (surf == EGL_NO_SURFACE || s->paused) {
-            usleep(16000);
-            continue;
-        }
-
-        uint32_t fw = 0, fh = 0;
-        bool updated = false;
+        // Wait on condvar until a new frame, display option, surface change, or quit arrives
         pthread_mutex_lock(&s->fb_lock);
-        if (s->fb_copy && s->fb_w > 0 && s->fb_h > 0) {
-            fw = s->fb_w;
-            fh = s->fb_h;
-            if (s->fb_seq != s->gl_uploaded_seq) {
-                size_t bytes = (size_t)fw * (size_t)fh * sizeof(uint32_t);
-                if (bytes > staging_cap) {
-                    free(staging);
-                    staging = (uint32_t*)malloc(bytes);
-                    staging_cap = bytes;
-                }
-                if (staging) {
-                    memcpy(staging, s->fb_copy, bytes);
-                    s->gl_uploaded_seq = s->fb_seq;
-                    updated = true;
-                }
-            }
+        while (!s->quit_requested && !s->render_dirty && !s->win_changed && !s->win_destroyed) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 80000000L; // 80ms safety wakeup
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&s->render_cond, &s->fb_lock, &ts);
+            break;
         }
-        pthread_mutex_unlock(&s->fb_lock);
-
-        if (fw == 0 || fh == 0 || sw <= 0 || sh <= 0) {
-            usleep(12000);
+        if (s->quit_requested) {
+            pthread_mutex_unlock(&s->fb_lock);
+            break;
+        }
+        if (surf == EGL_NO_SURFACE || s->paused || !s->render_dirty || !s->fb_front || s->fb_w == 0 || s->fb_h == 0) {
+            pthread_mutex_unlock(&s->fb_lock);
             continue;
         }
+
+        uint32_t fw = s->fb_w, fh = s->fb_h;
+        bool need_upload = (s->fb_seq != s->gl_uploaded_seq);
+        if (need_upload) {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            if (tex_w != fw || tex_h != fh) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)fw, (GLsizei)fh, 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, s->fb_front);
+                tex_w = fw;
+                tex_h = fh;
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)fw, (GLsizei)fh,
+                                GL_RGBA, GL_UNSIGNED_BYTE, s->fb_front);
+            }
+            s->gl_uploaded_seq = s->fb_seq;
+        }
+        s->render_dirty = false;
+        pthread_mutex_unlock(&s->fb_lock);
 
         EGLint actual_w = sw, actual_h = sh;
         eglQuerySurface(dpy, surf, EGL_WIDTH, &actual_w);
         eglQuerySurface(dpy, surf, EGL_HEIGHT, &actual_h);
         if (actual_w > 0 && actual_h > 0) { sw = actual_w; sh = actual_h; }
+        if (sw <= 0 || sh <= 0) continue;
 
         glBindTexture(GL_TEXTURE_2D, tex);
         GLint filt = s->linear_filter ? GL_LINEAR : GL_NEAREST;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
 
-        if (updated && staging) {
-            if (tex_w != fw || tex_h != fh) {
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)fw, (GLsizei)fh, 0,
-                             GL_RGBA, GL_UNSIGNED_BYTE, staging);
-                tex_w = fw;
-                tex_h = fh;
-            } else {
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)fw, (GLsizei)fh,
-                                GL_RGBA, GL_UNSIGNED_BYTE, staging);
-            }
-        }
-
-        // Compute aspect-preserving viewport (or full stretch if aspect_fill)
         int32_t vx = 0, vy = 0, vw = sw, vh = sh;
         if (!s->aspect_fill) {
             float src_ar = (float)fw / (float)fh;
@@ -491,6 +526,7 @@ static void* render_thread_fn(void* arg) {
         }
         pthread_mutex_lock(&s->surf_lock);
         s->vp_x = vx; s->vp_y = vy; s->vp_w = vw; s->vp_h = vh;
+        s->surf_w = sw; s->surf_h = sh;
         pthread_mutex_unlock(&s->surf_lock);
 
         glViewport(0, 0, sw, sh);
@@ -509,11 +545,8 @@ static void* render_thread_fn(void* arg) {
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, kUv);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         eglSwapBuffers(dpy, surf);
-
-        usleep(updated ? 4000 : 12000);
     }
 
-    free(staging);
     if (dpy != EGL_NO_DISPLAY) {
         eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (tex) glDeleteTextures(1, &tex);
@@ -525,6 +558,43 @@ static void* render_thread_fn(void* arg) {
     return NULL;
 }
 
+// Cleanly join threads and free a terminated session (fixes Android relaunch bug!)
+static void destroy_session_locked(JNIEnv* env) {
+    WAAndroidSession* s = g_sess;
+    if (!s) return;
+    g_sess = NULL;
+
+    s->quit_requested = true;
+    s->paused = false;
+    WAInputEvent ev = { .kind = EV_QUIT };
+    push_event(s, ev);
+    signal_render(s, true);
+
+    if (s->game_thread_started) {
+        pthread_join(s->game_thread, NULL);
+        s->game_thread_started = false;
+    }
+    if (s->render_thread_started) {
+        pthread_join(s->render_thread, NULL);
+        s->render_thread_started = false;
+    }
+    if (s->pending_win) {
+        ANativeWindow_release(s->pending_win);
+        s->pending_win = NULL;
+    }
+    if (s->asset_mgr_global && env) {
+        (*env)->DeleteGlobalRef(env, s->asset_mgr_global);
+        s->asset_mgr_global = NULL;
+    }
+    free(s->fb_back);
+    free(s->fb_front);
+    pthread_cond_destroy(&s->render_cond);
+    pthread_mutex_destroy(&s->ev_lock);
+    pthread_mutex_destroy(&s->fb_lock);
+    pthread_mutex_destroy(&s->surf_lock);
+    free(s);
+}
+
 // ---------------- JNI Exports ----------------
 JNIEXPORT jlong JNICALL
 Java_com_wormsarmageddon_recomp_MainActivity_nativeStartGame(
@@ -533,14 +603,32 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeStartGame(
     jint resW, jint resH, jboolean aspectFill, jboolean linearFilter, jboolean muted) {
     (void)thiz;
     pthread_mutex_lock(&g_sess_lock);
-    if (g_sess) {
-        pthread_mutex_unlock(&g_sess_lock);
-        return (jlong)(intptr_t)g_sess;
+    if (g_sess && g_sess->quit_requested) {
+        destroy_session_locked(env);
     }
+    if (g_sess) {
+        // Live session resumed (e.g. Activity recreated): re-bind the new Surface cleanly
+        WAAndroidSession* s = g_sess;
+        s->aspect_fill = aspectFill != JNI_FALSE;
+        s->linear_filter = linearFilter != JNI_FALSE;
+        s->muted = muted != JNI_FALSE;
+        s->paused = false;
+        pthread_mutex_lock(&s->surf_lock);
+        if (s->pending_win) ANativeWindow_release(s->pending_win);
+        s->pending_win = jSurface ? ANativeWindow_fromSurface(env, jSurface) : NULL;
+        s->win_changed = true;
+        s->surf_w = surfW; s->surf_h = surfH;
+        pthread_mutex_unlock(&s->surf_lock);
+        signal_render(s, true);
+        pthread_mutex_unlock(&g_sess_lock);
+        return (jlong)(intptr_t)s;
+    }
+
     WAAndroidSession* s = (WAAndroidSession*)calloc(1, sizeof(WAAndroidSession));
     pthread_mutex_init(&s->ev_lock, NULL);
     pthread_mutex_init(&s->fb_lock, NULL);
     pthread_mutex_init(&s->surf_lock, NULL);
+    pthread_cond_init(&s->render_cond, NULL);
 
     const char* sd = (*env)->GetStringUTFChars(env, jSaveDir, NULL);
     snprintf(s->save_dir, sizeof(s->save_dir), "%s", sd ? sd : "");
@@ -591,6 +679,7 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSurfaceCreated(
     s->win_changed = true;
     s->surf_w = w; s->surf_h = h;
     pthread_mutex_unlock(&s->surf_lock);
+    signal_render(s, true);
 }
 
 JNIEXPORT void JNICALL
@@ -602,6 +691,7 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSurfaceChanged(
     pthread_mutex_lock(&s->surf_lock);
     s->surf_w = w; s->surf_h = h;
     pthread_mutex_unlock(&s->surf_lock);
+    signal_render(s, true);
 }
 
 JNIEXPORT void JNICALL
@@ -614,6 +704,7 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSurfaceDestroyed(
     if (s->pending_win) { ANativeWindow_release(s->pending_win); s->pending_win = NULL; }
     s->win_destroyed = true;
     pthread_mutex_unlock(&s->surf_lock);
+    signal_render(s, false);
 }
 
 JNIEXPORT void JNICALL
@@ -621,7 +712,9 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSetPaused(
     JNIEnv* env, jobject thiz, jlong sid, jboolean paused) {
     (void)env; (void)thiz;
     WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
-    if (s) s->paused = (paused != JNI_FALSE);
+    if (!s) return;
+    s->paused = (paused != JNI_FALSE);
+    if (!s->paused) signal_render(s, true);
 }
 
 JNIEXPORT void JNICALL
@@ -633,6 +726,7 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSetDisplayOptions(
     s->aspect_fill = (aspectFill != JNI_FALSE);
     s->linear_filter = (linearFilter != JNI_FALSE);
     s->muted = (muted != JNI_FALSE);
+    signal_render(s, true);
 }
 
 JNIEXPORT void JNICALL
@@ -643,6 +737,19 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSetResolution(
     if (!s) return;
     WAInputEvent ev = { .kind = EV_SET_RES, .a = w, .b = h };
     push_event(s, ev);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeGetFramebufferSize(
+    JNIEnv* env, jobject thiz, jlong sid) {
+    (void)env; (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s) return (640 << 16) | 480;
+    pthread_mutex_lock(&s->fb_lock);
+    uint32_t fw = s->fb_w ? s->fb_w : 640u;
+    uint32_t fh = s->fb_h ? s->fb_h : 480u;
+    pthread_mutex_unlock(&s->fb_lock);
+    return (jint)(((fw & 0xffffu) << 16) | (fh & 0xffffu));
 }
 
 JNIEXPORT jint JNICALL
@@ -662,7 +769,6 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeMapTouch(
     pthread_mutex_unlock(&s->fb_lock);
 
     if (vw <= 0 || vh <= 0) return 0;
-    // Note: GL viewport vy is from bottom; screen sy is from top!
     float top_y = (float)(sh - (vy + vh));
     float nx = (sx - (float)vx) / (float)vw;
     float ny = (sy - top_y) / (float)vh;
@@ -790,4 +896,14 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeRequestQuit(
     s->quit_requested = true;
     WAInputEvent ev = { .kind = EV_QUIT };
     push_event(s, ev);
+    signal_render(s, true);
+}
+
+JNIEXPORT void JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeShutdown(
+    JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    pthread_mutex_lock(&g_sess_lock);
+    destroy_session_locked(env);
+    pthread_mutex_unlock(&g_sess_lock);
 }

@@ -473,6 +473,7 @@ void wa_set_resolution(WAProcess* p, uint32_t w, uint32_t h) {
 
 void wa_process_destroy(WAProcess* p) {
     wa_audio_destroy(p);
+    wa_leadtools_destroy();
     wa_registry_save(p);
     wa_vfs_destroy(p);
     for (int i = 0; i < WA_MAX_FILES; i++) {

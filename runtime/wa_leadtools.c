@@ -28,6 +28,14 @@ typedef struct {
 
 static LTBitmap g_lt_bitmaps[LT_MAX_BITMAPS];
 
+void wa_leadtools_destroy(void) {
+    for (int i = 0; i < LT_MAX_BITMAPS; i++) {
+        free(g_lt_bitmaps[i].pixels);
+        g_lt_bitmaps[i].pixels = NULL;
+        g_lt_bitmaps[i].used = false;
+    }
+}
+
 static int lt_alloc_slot(void) {
     for (int i = 0; i < LT_MAX_BITMAPS; i++) {
         if (!g_lt_bitmaps[i].used) {

@@ -623,6 +623,39 @@ static uint32_t format_guest_sprintf(uint8_t* mem, char* out, size_t cap, const 
     return (uint32_t)pos;
 }
 
+static void destroy_window_recursive(WAProcess* p, uint32_t hwnd) {
+    if (!hwnd) return;
+    // Destroy all direct children first
+    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+        if (p->windows[i].used && p->windows[i].parent == hwnd) {
+            destroy_window_recursive(p, p->windows[i].hwnd);
+        }
+    }
+    WAWindow* w = find_win(p, hwnd);
+    if (!w) return;
+    // Cancel any timers attached to this window
+    for (int i = 0; i < WA_MAX_TIMERS; i++) {
+        if (p->timers[i].active && !p->timers[i].is_mm_timer && p->timers[i].hwnd == hwnd) {
+            p->timers[i].active = false;
+        }
+    }
+    if (p->capture_hwnd == hwnd) p->capture_hwnd = 0;
+    if (p->focus_hwnd == hwnd) {
+        p->focus_hwnd = 0;
+        if (p->ime_visible) {
+            p->ime_visible = false;
+            if (p->on_ime_request) p->on_ime_request(p, false, NULL);
+        }
+    }
+    if (p->active_hwnd == hwnd) p->active_hwnd = 0;
+    wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0002u, 0, 0); // WM_DESTROY
+    free(w->lb_items);
+    w->lb_items = NULL;
+    w->lb_count = w->lb_cap = 0;
+    w->visible = false;
+    w->used = false;
+}
+
 bool wa_user32_call(WAProcess* p, const char* name) {
     CpuContext* c = &p->cpu;
 
@@ -685,11 +718,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
         return true;
     }
     if (!strcmp(name, "DestroyWindow")) {
-        WAWindow* w = find_win(p, wa_arg(c, 0));
-        if (w) {
-            wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0002u, 0, 0); // WM_DESTROY
-            w->used = false;
-        }
+        destroy_window_recursive(p, wa_arg(c, 0));
         wa_ret(c, 1, 1u);
         return true;
     }
@@ -816,8 +845,8 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     if (!strcmp(name, "GetSystemMetrics")) {
         uint32_t idx = wa_arg(c, 0);
         uint32_t v = 0;
-        if (idx == 0u) v = 800u; // SM_CXSCREEN
-        else if (idx == 1u) v = 600u; // SM_CYSCREEN
+        if (idx == 0u) v = 1280u; // SM_CXSCREEN
+        else if (idx == 1u) v = 720u; // SM_CYSCREEN
         else if (idx == 2u || idx == 3u) v = 16u; // scrollbars
         else if (idx == 4u) v = 20u; // caption
         else if (idx == 11u || idx == 12u) v = 32u; // icon
@@ -1113,7 +1142,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     }
     if (!strcmp(name, "EnumDisplaySettingsA")) {
         uint32_t idx = wa_arg(c, 1), dm = wa_arg(c, 2);
-        static const uint32_t modes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}};
+        static const uint32_t modes[][2] = {{640, 480}, {800, 600}, {1024, 576}, {1024, 768}, {1280, 720}};
         uint32_t nmodes = (uint32_t)(sizeof(modes) / sizeof(modes[0]));
         if (idx == 0xffffffffu || idx == 0xfffffffeu) idx = 1u;
         if (idx >= nmodes) { wa_ret(c, 3, 0u); return true; }
@@ -1554,7 +1583,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
                 }
             }
             int32_t dr = dw ? dw->dialog_result : 0;
-            if (dw) dw->used = false;
+            destroy_window_recursive(p, hdlg);
             wa_ret(c, 5, (uint32_t)dr);
             return true;
         }

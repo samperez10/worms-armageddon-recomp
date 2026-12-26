@@ -83,6 +83,13 @@ static uint64_t g_audio_nonzero_samples = 0;
 static double g_audio_sum_sq = 0.0;
 static uint64_t g_audio_total_samples = 0;
 
+static bool has_visible_ctrl(WAProcess* p, uint32_t ctrl_id) {
+    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+        if (p->windows[i].used && p->windows[i].visible && p->windows[i].ctrl_id == ctrl_id) return true;
+    }
+    return false;
+}
+
 static void on_idle(WAProcess* p) {
     g_idle_ticks++;
     p->time_offset_ms += 20;
@@ -96,6 +103,10 @@ static void on_idle(WAProcess* p) {
     }
     if (g_playtest) {
         if (g_idle_ticks == 60) {
+            if (!has_visible_ctrl(p, 1753u)) {
+                fprintf(stderr, "[WA Playtest] FAIL: Main Menu logo ctrl 1753 should be visible!\n");
+                exit(10);
+            }
             save_shot("01_mainmenu.ppm");
             printf("[WA Playtest] Clicking Single Player (197, 186)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 197, 186);
@@ -104,6 +115,10 @@ static void on_idle(WAProcess* p) {
         } else if (g_idle_ticks == 64) {
             wa_inject_mouse_button(p, 0, false, 197, 186);
         } else if (g_idle_ticks == 120) {
+            if (has_visible_ctrl(p, 1753u)) {
+                fprintf(stderr, "[WA Playtest] FAIL: Main Menu logo ctrl 1753 leaked onto Single Player submenu!\n");
+                exit(11);
+            }
             save_shot("02_singleplayer.ppm");
             printf("[WA Playtest] Clicking Quickstart (187, 102)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 187, 102);

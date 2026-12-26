@@ -41,6 +41,8 @@ typedef struct {
     uint32_t freq;
     int32_t volume_mb;      // millibels: 0 = full, -10000 = silent
     int32_t pan_mb;         // -10000 = left, 0 = center, +10000 = right
+    float gain_l;           // cached linear left gain (avoids pow() in audio callback)
+    float gain_r;           // cached linear right gain
     bool playing;
     bool looping;
     double play_frame;      // fractional sample frame index in source buffer
@@ -63,6 +65,7 @@ typedef struct {
     uint32_t dsb_vtbl_va;
     uint32_t ds_obj_va;
     WADsBuffer bufs[WA_DS_MAX_BUFFERS];
+    int max_slot;
     WAMmioFile mmio[WA_MMIO_MAX_FILES];
     uint64_t mixed_frames;
     uint64_t active_play_calls;
@@ -139,6 +142,15 @@ static inline float read_sample_mono_or_ch(const uint8_t* data, uint32_t frame, 
     }
 }
 
+static void update_dsb_gains(WADsBuffer* b) {
+    float vol = (b->volume_mb <= -9900) ? 0.0f : (float)pow(10.0, (double)b->volume_mb / 2000.0);
+    float gl = vol, gr = vol;
+    if (b->pan_mb > 0) gl *= (float)pow(10.0, -(double)b->pan_mb / 2000.0);
+    else if (b->pan_mb < 0) gr *= (float)pow(10.0, (double)b->pan_mb / 2000.0);
+    b->gain_l = gl;
+    b->gain_r = gr;
+}
+
 void wa_audio_mix_frames(WAProcess* p, float* out_stereo, uint32_t frame_count) {
     memset(out_stereo, 0, (size_t)frame_count * 2u * sizeof(float));
     WAAudioState* st = (WAAudioState*)p->audio_state;
@@ -146,7 +158,9 @@ void wa_audio_mix_frames(WAProcess* p, float* out_stereo, uint32_t frame_count) 
 
     pthread_mutex_lock(&st->lock);
     const uint8_t* mem = p->cpu.mem;
-    for (int i = 0; i < WA_DS_MAX_BUFFERS; i++) {
+    int limit = st->max_slot;
+    if (limit > WA_DS_MAX_BUFFERS) limit = WA_DS_MAX_BUFFERS;
+    for (int i = 0; i < limit; i++) {
         WADsBuffer* b = &st->bufs[i];
         if (!b->used || !b->playing || b->is_primary || !b->data_va || b->data_size == 0) continue;
         uint32_t nch = b->channels ? b->channels : 1u;
@@ -156,10 +170,15 @@ void wa_audio_mix_frames(WAProcess* p, float* out_stereo, uint32_t frame_count) 
         if (total_frames == 0) continue;
 
         double step = (double)(b->freq ? b->freq : (b->sample_rate ? b->sample_rate : 22050u)) / (double)WA_MIX_RATE;
-        float vol = (b->volume_mb <= -9900) ? 0.0f : (float)pow(10.0, (double)b->volume_mb / 2000.0);
-        float gl = vol, gr = vol;
-        if (b->pan_mb > 0) gl *= (float)pow(10.0, -(double)b->pan_mb / 2000.0);
-        else if (b->pan_mb < 0) gr *= (float)pow(10.0, (double)b->pan_mb / 2000.0);
+        float gl = b->gain_l, gr = b->gain_r;
+        if (gl == 0.0f && gr == 0.0f) {
+            b->play_frame += step * (double)frame_count;
+            if ((uint32_t)b->play_frame >= total_frames) {
+                if (b->looping) b->play_frame = fmod(b->play_frame, (double)total_frames);
+                else { b->playing = false; b->play_frame = 0.0; }
+            }
+            continue;
+        }
 
         const uint8_t* data = mem + b->data_va;
         for (uint32_t f = 0; f < frame_count; f++) {
@@ -177,12 +196,29 @@ void wa_audio_mix_frames(WAProcess* p, float* out_stereo, uint32_t frame_count) 
             uint32_t f1 = f0 + 1u;
             if (f1 >= total_frames) f1 = b->looping ? 0u : f0;
             float frac = (float)(b->play_frame - (double)f0);
-            float sl = read_sample_mono_or_ch(data, f0, 0, nch, bps) * (1.0f - frac)
-                     + read_sample_mono_or_ch(data, f1, 0, nch, bps) * frac;
-            float sr = (nch > 1)
-                     ? (read_sample_mono_or_ch(data, f0, 1, nch, bps) * (1.0f - frac)
-                        + read_sample_mono_or_ch(data, f1, 1, nch, bps) * frac)
-                     : sl;
+            float sl, sr;
+            if (bps == 16u) {
+                const int16_t* s16 = (const int16_t*)data;
+                if (nch > 1u) {
+                    float l0 = (float)s16[f0 * 2u] * (1.0f / 32768.0f);
+                    float l1 = (float)s16[f1 * 2u] * (1.0f / 32768.0f);
+                    float r0 = (float)s16[f0 * 2u + 1u] * (1.0f / 32768.0f);
+                    float r1 = (float)s16[f1 * 2u + 1u] * (1.0f / 32768.0f);
+                    sl = l0 + (l1 - l0) * frac;
+                    sr = r0 + (r1 - r0) * frac;
+                } else {
+                    float l0 = (float)s16[f0] * (1.0f / 32768.0f);
+                    float l1 = (float)s16[f1] * (1.0f / 32768.0f);
+                    sl = sr = l0 + (l1 - l0) * frac;
+                }
+            } else {
+                sl = read_sample_mono_or_ch(data, f0, 0, nch, 8u) * (1.0f - frac)
+                   + read_sample_mono_or_ch(data, f1, 0, nch, 8u) * frac;
+                sr = (nch > 1u)
+                   ? (read_sample_mono_or_ch(data, f0, 1, nch, 8u) * (1.0f - frac)
+                      + read_sample_mono_or_ch(data, f1, 1, nch, 8u) * frac)
+                   : sl;
+            }
             out_stereo[f * 2u + 0u] += sl * gl;
             out_stereo[f * 2u + 1u] += sr * gr;
             b->play_frame += step;
@@ -217,9 +253,12 @@ static int alloc_dsb(WAProcess* p, WAAudioState* st) {
             st->bufs[i].sample_rate = 22050;
             st->bufs[i].freq = 22050;
             st->bufs[i].bits_per_sample = 16;
+            st->bufs[i].gain_l = 1.0f;
+            st->bufs[i].gain_r = 1.0f;
             st->bufs[i].obj_va = wa_heap_alloc(p, 8, false);
             mem_wr32(p->cpu.mem, st->bufs[i].obj_va + 0u, st->dsb_vtbl_va);
             mem_wr32(p->cpu.mem, st->bufs[i].obj_va + 4u, (uint32_t)i);
+            if (i + 1 > st->max_slot) st->max_slot = i + 1;
             return i;
         }
     }
@@ -309,6 +348,8 @@ bool wa_dsound_com_call(WAProcess* p, uint32_t va) {
             dup->freq = orig->freq;
             dup->volume_mb = orig->volume_mb;
             dup->pan_mb = orig->pan_mb;
+            dup->gain_l = orig->gain_l;
+            dup->gain_r = orig->gain_r;
             if (pp_out) mem_wr32(c->mem, pp_out, dup->obj_va);
             pthread_mutex_unlock(&st->lock);
             wa_ret(c, 3, 0u);
@@ -520,7 +561,7 @@ bool wa_dsound_com_call(WAProcess* p, uint32_t va) {
         int32_t vol = (int32_t)wa_arg(c, 1);
         pthread_mutex_lock(&st->lock);
         WADsBuffer* b = get_dsb(p, this_va);
-        if (b) b->volume_mb = vol;
+        if (b) { b->volume_mb = vol; update_dsb_gains(b); }
         pthread_mutex_unlock(&st->lock);
         wa_ret(c, 2, 0u);
         return true;
@@ -529,7 +570,7 @@ bool wa_dsound_com_call(WAProcess* p, uint32_t va) {
         int32_t pan = (int32_t)wa_arg(c, 1);
         pthread_mutex_lock(&st->lock);
         WADsBuffer* b = get_dsb(p, this_va);
-        if (b) b->pan_mb = pan;
+        if (b) { b->pan_mb = pan; update_dsb_gains(b); }
         pthread_mutex_unlock(&st->lock);
         wa_ret(c, 2, 0u);
         return true;
