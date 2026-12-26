@@ -162,10 +162,11 @@ static void notify_parent_cmd(WAProcess* p, WAWindow* w, uint16_t code) {
     wa_call_wndproc(p, par->wndproc, par->hwnd, 0x0111u, wp, w->hwnd); // WM_COMMAND
 }
 
-static void update_focus_and_ime(WAProcess* p, uint32_t new_focus) {
+static void update_focus_and_ime(WAProcess* p, uint32_t new_focus, bool user_initiated) {
     if (p->focus_hwnd == new_focus) {
         WAWindow* nw = find_win(p, new_focus);
-        if (nw && nw->ctrl_kind == WA_CTRL_EDIT && !p->ime_visible) {
+        if (user_initiated && nw && nw->ctrl_kind == WA_CTRL_EDIT &&
+            nw->visible && nw->enabled && !(nw->style & 0x0800u) && !p->ime_visible) {
             p->ime_visible = true;
             if (p->on_ime_request) p->on_ime_request(p, true, nw->text);
         }
@@ -179,10 +180,17 @@ static void update_focus_and_ime(WAProcess* p, uint32_t new_focus) {
     }
     WAWindow* nw = find_win(p, new_focus);
     if (nw) wa_call_wndproc(p, nw->wndproc, new_focus, 0x0007u, old, 0); // WM_SETFOCUS
-    bool want_ime = (nw && nw->ctrl_kind == WA_CTRL_EDIT && nw->visible && nw->enabled && !(nw->style & 0x0800u));
+    bool can_ime = (nw && nw->ctrl_kind == WA_CTRL_EDIT && nw->visible && nw->enabled && !(nw->style & 0x0800u));
+    // Never auto-open the soft keyboard from programmatic SetFocus() (e.g. MFC
+    // WM_INITDIALOG focusing the first EDIT box when opening the Wi-Fi/LAN lobby).
+    // Only open IME on an explicit user tap, while still dismissing IME if focus
+    // leaves an editable EDIT control.
+    bool want_ime = can_ime ? (user_initiated || p->ime_visible) : false;
     if (want_ime != p->ime_visible) {
         p->ime_visible = want_ime;
         if (p->on_ime_request) p->on_ime_request(p, want_ime, want_ime ? nw->text : NULL);
+    } else if (want_ime && user_initiated && p->on_ime_request) {
+        p->on_ime_request(p, true, nw->text);
     }
 }
 
@@ -204,7 +212,7 @@ bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va) {
             if (w && w->enabled) {
                 w->btn_pressed = true;
                 p->capture_hwnd = hwnd;
-                update_focus_and_ime(p, hwnd);
+                update_focus_and_ime(p, hwnd, false);
                 w->needs_paint = true;
             }
             res = 0u;
@@ -241,7 +249,7 @@ bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va) {
         } else res = def_window_proc(p, hwnd, msg, wp, lp);
     } else if (va == WA_PROC_EDIT) {
         if (msg == 0x0201u && w && w->enabled) {
-            update_focus_and_ime(p, hwnd);
+            update_focus_and_ime(p, hwnd, true);
             w->edit_sel_start = w->edit_sel_end = (uint32_t)strlen(w->text);
             res = 0u;
         } else if (msg == 0x00b0u && w) { // EM_GETSEL
@@ -400,7 +408,7 @@ bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va) {
                 w->extra[14] = (uint32_t)(int32_t)cy;
                 w->extra[15] = (uint32_t)w->lb_topindex;
             }
-            update_focus_and_ime(p, hwnd);
+            update_focus_and_ime(p, hwnd, false);
             res = 0u;
         } else if (w && msg == 0x0200u && p->capture_hwnd == hwnd && (wp & 1u)) { // WM_MOUSEMOVE touch-drag scroll
             int16_t cy = (int16_t)((lp >> 16) & 0xffffu);
@@ -782,13 +790,16 @@ void wa_inject_mouse_button(WAProcess* p, int button, bool down, int32_t x, int3
     p->key_state[(button == 0) ? 0x01 : 0x02] = down ? 0x80 : 0x00;
     uint32_t target = hit_test_window(p, x, y);
     if (!target) return;
-    // Blur focused EDIT control and dismiss IME if user taps outside it
-    if (down && button == 0 && p->focus_hwnd && p->focus_hwnd != target) {
-        WAWindow* fw = find_win(p, p->focus_hwnd);
-        if (fw && fw->ctrl_kind == WA_CTRL_EDIT) {
-            WAWindow* tw = find_win(p, target);
-            if (!tw || tw->ctrl_kind != WA_CTRL_EDIT) {
-                update_focus_and_ime(p, target);
+    // Open IME when user taps an editable EDIT control (including subclassed
+    // CEdit boxes), and blur/dismiss IME when tapping outside a focused EDIT.
+    if (down && button == 0) {
+        WAWindow* tw = find_win(p, target);
+        if (tw && tw->ctrl_kind == WA_CTRL_EDIT && tw->visible && tw->enabled && !(tw->style & 0x0800u)) {
+            update_focus_and_ime(p, target, true);
+        } else if (p->focus_hwnd && p->focus_hwnd != target) {
+            WAWindow* fw = find_win(p, p->focus_hwnd);
+            if (fw && fw->ctrl_kind == WA_CTRL_EDIT) {
+                update_focus_and_ime(p, target, false);
             }
         }
     }
@@ -1553,7 +1564,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     if (!strcmp(name, "GetActiveWindow") || !strcmp(name, "GetForegroundWindow")) { wa_ret(c, 0, p->main_hwnd); return true; }
     if (!strcmp(name, "SetFocus")) {
         uint32_t prev = p->focus_hwnd;
-        update_focus_and_ime(p, wa_arg(c, 0));
+        update_focus_and_ime(p, wa_arg(c, 0), false);
         wa_ret(c, 1, prev); return true;
     }
     if (!strcmp(name, "SetActiveWindow") || !strcmp(name, "SetForegroundWindow") || !strcmp(name, "BringWindowToTop")) {
