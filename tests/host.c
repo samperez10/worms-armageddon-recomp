@@ -115,8 +115,43 @@ static bool has_visible_ctrl(WAProcess* p, uint32_t ctrl_id) {
     return false;
 }
 
+static WAWindow* find_visible_ctrl(WAProcess* p, uint32_t ctrl_id) {
+    for (int i = WA_MAX_WINDOWS - 1; i >= 0; i--) {
+        if (p->windows[i].used && p->windows[i].visible && p->windows[i].ctrl_id == ctrl_id) {
+            return &p->windows[i];
+        }
+    }
+    return NULL;
+}
+
+static bool get_esc_btn_center(WAProcess* p, uint32_t dlg_off, uint32_t btn_id, int32_t* out_x, int32_t* out_y) {
+    uint32_t app = mem_rd32(p->cpu.mem, 0x007a0884u);
+    if (app < 0x400000u) return false;
+    uint32_t sess = mem_rd32(p->cpu.mem, app + 0xa0u);
+    if (sess < 0x400000u) return false;
+    uint32_t dlg = mem_rd32(p->cpu.mem, sess + dlg_off);
+    if (dlg < 0x400000u) return false;
+    int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+    if (!wa_ui_get_esc_menu_rect(p, &ex, &ey, &ew, &eh, NULL)) return false;
+    for (uint32_t i = 0; i < 8u; i++) {
+        uint32_t e = dlg + i * 0x38u;
+        uint32_t id = mem_rd32(p->cpu.mem, e + 0x30u);
+        uint32_t slider = mem_rd32(p->cpu.mem, e + 0x60u);
+        int32_t x0 = (int32_t)mem_rd32(p->cpu.mem, e + 0x40u);
+        int32_t y0 = (int32_t)mem_rd32(p->cpu.mem, e + 0x44u);
+        int32_t x1 = (int32_t)mem_rd32(p->cpu.mem, e + 0x48u);
+        int32_t y1 = (int32_t)mem_rd32(p->cpu.mem, e + 0x4cu);
+        if (x1 > x0 && y1 > y0 && slider == 0u && id == btn_id) {
+            *out_x = ex + (x0 + x1) / 2;
+            *out_y = ey + (y0 + y1) / 2;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void on_idle(WAProcess* p) {
-    if (p->in_peek_message && (g_lan_host || g_lan_join)) return;
+    if (p->in_peek_message && (g_lan_host || g_lan_join) && g_last_w < 800u) return;
     g_idle_ticks++;
     p->time_offset_ms += 20;
     float mix_buf[882 * 2];
@@ -342,14 +377,82 @@ static void on_idle(WAProcess* p) {
                 }
                 printf("[WA Playtest] PASS: Pause Menu Resume Game + Volume drag + Hide Cursor verified!\n");
                 fflush(stdout);
-            } else if (dt == 540) {
-                printf("[WA Playtest] Invoking wa_ui_quit_match_to_menu() to test returning to menu...\n");
-                fflush(stdout);
-                if (!wa_ui_quit_match_to_menu(p)) {
-                    fprintf(stderr, "[WA Playtest] FAIL: wa_ui_quit_match_to_menu returned false!\n");
-                    exit(16);
+                // Re-open Esc Pause Menu to verify "Force Sudden Death" -> "Are You Sure?" -> "Yes"!
+                wa_inject_key(p, 0x1bu, true);
+            } else if (dt == 527) {
+                wa_inject_key(p, 0x1bu, false);
+            } else if (dt == 545) {
+                int32_t fx = 0, fy = 0;
+                if (!get_esc_btn_center(p, 0x30u, 0u, &fx, &fy)) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Could not locate Force Sudden Death button in Esc menu!\n");
+                    exit(25);
                 }
-            } else if (dt > 545 && g_last_w == 640 && g_last_h == 480) {
+                printf("[WA Playtest] Clicking Force Sudden Death at (%d, %d)...\n", fx, fy);
+                fflush(stdout);
+                wa_inject_mouse_move(p, fx, fy);
+                wa_inject_mouse_button(p, 0, true, fx, fy);
+            } else if (dt == 550) {
+                // Release LMB 5 ticks AFTER WA transitioned esc_state 1 -> 2 (simulating real human tap!).
+                // Must NOT clobber dlg 0x38 cursor or slide "Are You Sure?" back up!
+                wa_inject_mouse_button(p, 0, false, 60, 180);
+            } else if (dt == 568) {
+                int32_t ex = 0, ey = 0, ew = 0, eh = 0, ux = 0, uy = 0, uw = 0, uh = 0;
+                uint32_t estate = 0;
+                if (!wa_ui_get_esc_menu_union_rect(p, &ex, &ey, &ew, &eh, &ux, &uy, &uw, &uh, &estate) ||
+                    estate != 2u || uh <= eh) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Esc confirm 'Are You Sure?' did not stay open (state=%u eh=%d uh=%d)!\n",
+                            estate, eh, uh);
+                    exit(26);
+                }
+                save_shot("07d_esc_confirm.ppm");
+                int32_t yx = 0, yy = 0;
+                if (!get_esc_btn_center(p, 0x38u, 0u, &yx, &yy)) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Could not locate YES button in Are You Sure dialog!\n");
+                    exit(27);
+                }
+                printf("[WA Playtest] Confirming Force Sudden Death YES at (%d, %d) (union=%d,%d %dx%d)...\n",
+                       yx, yy, ux, uy, uw, uh);
+                fflush(stdout);
+                wa_inject_mouse_move(p, yx, yy);
+                wa_inject_mouse_button(p, 0, true, yx, yy);
+            } else if (dt == 571) {
+                wa_inject_mouse_button(p, 0, false, 60, 260);
+            } else if (dt == 582) {
+                // Clicking YES closes Esc menu (open=0) and queues/consumes Force Sudden Death ([session+0x478])
+                if (wa_ui_is_esc_menu_open(p)) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Force Sudden Death YES did not close Esc menu!\n");
+                    exit(28);
+                }
+                printf("[WA Playtest] PASS: Force Sudden Death confirmed cleanly (Esc menu closed)! Now testing Esc -> Quit The Game -> Yes...\n");
+                fflush(stdout);
+                wa_inject_key(p, 0x1bu, true);
+            } else if (dt == 584) {
+                wa_inject_key(p, 0x1bu, false);
+            } else if (dt == 602) {
+                int32_t qx = 0, qy = 0;
+                if (!get_esc_btn_center(p, 0x30u, 2u, &qx, &qy)) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Could not locate Quit The Game button!\n");
+                    exit(29);
+                }
+                wa_inject_mouse_move(p, qx, qy);
+                wa_inject_mouse_button(p, 0, true, qx, qy);
+            } else if (dt == 606) {
+                wa_inject_mouse_button(p, 0, false, 60, 220);
+            } else if (dt == 622) {
+                int32_t yx = 0, yy = 0;
+                uint32_t estate = 0;
+                if (!wa_ui_get_esc_menu_rect(p, NULL, NULL, NULL, NULL, &estate) || estate != 2u ||
+                    !get_esc_btn_center(p, 0x38u, 0u, &yx, &yy)) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Quit The Game confirm dialog not open (state=%u)!\n", estate);
+                    exit(30);
+                }
+                printf("[WA Playtest] Confirming Quit The Game YES at (%d, %d)...\n", yx, yy);
+                fflush(stdout);
+                wa_inject_mouse_move(p, yx, yy);
+                wa_inject_mouse_button(p, 0, true, yx, yy);
+            } else if (dt == 625) {
+                wa_inject_mouse_button(p, 0, false, 60, 260);
+            } else if (dt > 630 && g_last_w == 640 && g_last_h == 480) {
                 bool dlg_vis = false;
                 for (int i = 0; i < WA_MAX_WINDOWS; i++) {
                     if (p->windows[i].used && p->windows[i].is_dialog && p->windows[i].visible) { dlg_vis = true; break; }
@@ -357,7 +460,7 @@ static void on_idle(WAProcess* p) {
                 if (dlg_vis) {
                     save_shot("08_returned_to_menu.ppm");
                     double rms = g_audio_total_samples ? sqrt(g_audio_sum_sq / (double)g_audio_total_samples) : 0.0;
-                    printf("[WA Playtest] COMPLETE incl. Weapon Panel tap + CPU AI turn + Quit-to-Menu (ticks=%u, presents=%llu, audio_nonzero=%llu/%llu, rms=%.4f)\n",
+                    printf("[WA Playtest] COMPLETE incl. Weapon Panel + AI turn + Esc Force Sudden Death + Esc Quit-to-Menu (ticks=%u, presents=%llu, audio_nonzero=%llu/%llu, rms=%.4f)\n",
                            g_idle_ticks, (unsigned long long)p->present_count,
                            (unsigned long long)g_audio_nonzero_samples, (unsigned long long)g_audio_total_samples, rms);
                     if (g_audio_nonzero_samples < 50000 || rms < 0.002) {
@@ -366,8 +469,8 @@ static void on_idle(WAProcess* p) {
                     }
                     longjmp(g_exit_jmp, 1);
                 }
-            } else if (dt >= 760) {
-                fprintf(stderr, "[WA Playtest] FAIL: Did not return to 640x480 menu dialog after wa_ui_quit_match_to_menu (%ux%u)!\n",
+            } else if (dt >= 860) {
+                fprintf(stderr, "[WA Playtest] FAIL: Did not return to 640x480 menu dialog after Esc Quit-to-Menu (%ux%u)!\n",
                         g_last_w, g_last_h);
                 exit(17);
             }
@@ -412,19 +515,29 @@ static void on_idle(WAProcess* p) {
                 wa_inject_mouse_move(p, 170, 402);
                 wa_inject_mouse_button(p, 0, true, 170, 402);
             } else {
-                // Click IP edit field (410, 402) and type target IP
-                printf("[WA LanJoin] Clicking IP edit field (410, 402) and typing '%s'...\n", g_lan_join_ip);
+                // Click Player name edit field (410, 342) to give Client a unique name ("Client2")
+                printf("[WA LanJoin] Clicking Player name field (410, 342) to set unique name...\n");
                 fflush(stdout);
-                wa_inject_mouse_move(p, 410, 402);
-                wa_inject_mouse_button(p, 0, true, 410, 402);
+                wa_inject_mouse_move(p, 410, 342);
+                wa_inject_mouse_button(p, 0, true, 410, 342);
             }
         } else if (g_idle_ticks == 67) {
             if (g_lan_host) {
                 wa_inject_mouse_button(p, 0, false, 170, 402);
             } else {
-                wa_inject_mouse_button(p, 0, false, 410, 402);
+                wa_inject_mouse_button(p, 0, false, 410, 342);
             }
+        } else if (g_lan_join && g_idle_ticks == 70) {
+            for (int k = 0; k < 12; k++) { wa_inject_key(p, 0x08u, true); wa_inject_key(p, 0x08u, false); }
+            for (const char* s = "Client2"; *s; s++) wa_inject_char(p, (uint32_t)(unsigned char)*s);
+            // Now click IP edit field (410, 402) and type target IP
+            printf("[WA LanJoin] Clicking IP edit field (410, 402) and typing '%s'...\n", g_lan_join_ip);
+            fflush(stdout);
+            wa_inject_mouse_move(p, 410, 402);
+            wa_inject_mouse_button(p, 0, true, 410, 402);
         } else if (g_lan_join && g_idle_ticks == 72) {
+            wa_inject_mouse_button(p, 0, false, 410, 402);
+        } else if (g_lan_join && g_idle_ticks == 75) {
             for (const char* s = g_lan_join_ip; s && *s; s++) {
                 wa_inject_char(p, (uint32_t)(unsigned char)*s);
             }
@@ -446,22 +559,172 @@ static void on_idle(WAProcess* p) {
             wa_inject_mouse_button(p, 0, false, 204, 279);
         } else if (g_lan_host && g_idle_ticks == 150) {
             save_shot("lan_host_lobby.ppm");
-            printf("[WA LanHost] Host lobby active (presents=%llu)\n", (unsigned long long)p->present_count);
+            WAWindow* start_btn = find_visible_ctrl(p, 7017u);
+            if (!start_btn) {
+                fprintf(stderr, "[WA LanHost] FAIL: LAN Lobby Start button (id=7017) not found!\n");
+                exit(40);
+            }
+            if (start_btn->enabled || (start_btn->style & 0x08000000u) == 0u) {
+                fprintf(stderr, "[WA LanHost] FAIL: Start button should be DISABLED with 0 teams (en=%d style=0x%x)!\n",
+                        (int)start_btn->enabled, start_btn->style);
+                exit(41);
+            }
+            int32_t sx = 0, sy = 0;
+            wa_ui_get_window_origin(p, start_btn->hwnd, &sx, &sy);
+            sx += start_btn->w / 2; sy += start_btn->h / 2;
+            printf("[WA LanHost] Testing disabled 'Start the game' guard at (%d, %d)...\n", sx, sy);
+            fflush(stdout);
+            wa_inject_mouse_move(p, sx, sy);
+            wa_inject_mouse_button(p, 0, true, sx, sy);
+        } else if (g_lan_host && g_idle_ticks == 152) {
+            WAWindow* start_btn = find_visible_ctrl(p, 7017u);
+            if (start_btn) {
+                int32_t sx = 0, sy = 0;
+                wa_ui_get_window_origin(p, start_btn->hwnd, &sx, &sy);
+                wa_inject_mouse_button(p, 0, false, sx + start_btn->w / 2, sy + start_btn->h / 2);
+            }
+        } else if (g_lan_host && g_idle_ticks == 170) {
+            if (!find_visible_ctrl(p, 7017u) || g_last_w >= 800u) {
+                fprintf(stderr, "[WA LanHost] FAIL: Clicking disabled Start button launched a 0-worm match!\n");
+                exit(42);
+            }
+            printf("[WA LanHost] PASS: Disabled 'Start the game' ignored click (no 0-worm launch)!\n");
             fflush(stdout);
         } else if (g_lan_join && g_idle_ticks == 115) {
             save_shot("lan_join_connecting.ppm");
             printf("[WA LanJoin] Connecting snapshot saved (presents=%llu)\n", (unsigned long long)p->present_count);
             fflush(stdout);
-        } else if (g_lan_join && g_idle_ticks == 220) {
-            save_shot("lan_join_result.ppm");
-            printf("[WA LanJoin] Post-connect snapshot saved (presents=%llu)\n", (unsigned long long)p->present_count);
+        } else if ((g_lan_host && g_idle_ticks == 225) || (g_lan_join && g_idle_ticks == 135)) {
+            // Single-click a team in Team Name list (Host picks row 0 = 1-UP, Client picks row 1 = 2-UP)
+            int32_t ty = g_lan_host ? 155 : 169;
+            printf("[%s] Clicking Team Name row at (200, %d) to add team...\n",
+                   g_lan_host ? "WA LanHost" : "WA LanJoin", ty);
             fflush(stdout);
-            longjmp(g_exit_jmp, 1);
-        } else if (g_lan_host && g_idle_ticks >= 360) {
-            save_shot("lan_host_final.ppm");
-            printf("[WA LanHost] Host exiting cleanly (presents=%llu)\n", (unsigned long long)p->present_count);
+            wa_inject_mouse_move(p, 200, ty);
+            wa_inject_mouse_button(p, 0, true, 200, ty);
+        } else if ((g_lan_host && g_idle_ticks == 227) || (g_lan_join && g_idle_ticks == 137)) {
+            int32_t ty = g_lan_host ? 155 : 169;
+            wa_inject_mouse_button(p, 0, false, 200, ty);
+        } else if ((g_lan_host && g_idle_ticks == 265) || (g_lan_join && g_idle_ticks == 165)) {
+            // Click Ready lightbulb (center at 63, 190)
+            printf("[%s] Clicking Ready lightbulb (63, 190)...\n", g_lan_host ? "WA LanHost" : "WA LanJoin");
             fflush(stdout);
-            longjmp(g_exit_jmp, 1);
+            wa_inject_mouse_move(p, 63, 190);
+            wa_inject_mouse_button(p, 0, true, 63, 190);
+        } else if ((g_lan_host && g_idle_ticks == 267) || (g_lan_join && g_idle_ticks == 167)) {
+            wa_inject_mouse_button(p, 0, false, 63, 190);
+        } else if (g_lan_host && g_idle_ticks == 330) {
+            save_shot("lan_host_ready.ppm");
+            WAWindow* start_btn = find_visible_ctrl(p, 7017u);
+            if (!start_btn || !start_btn->enabled) {
+                fprintf(stderr, "[WA LanHost] FAIL: Start button did not enable after both players added teams & readied (btn=%p en=%d)!\n",
+                        (void*)start_btn, start_btn ? (int)start_btn->enabled : -1);
+                exit(43);
+            }
+            int32_t sx = 0, sy = 0;
+            wa_ui_get_window_origin(p, start_btn->hwnd, &sx, &sy);
+            sx += start_btn->w / 2; sy += start_btn->h / 2;
+            printf("[WA LanHost] Start button ENABLED! Launching real LAN match at (%d, %d)...\n", sx, sy);
+            fflush(stdout);
+            wa_inject_mouse_move(p, sx, sy);
+            wa_inject_mouse_button(p, 0, true, sx, sy);
+        } else if (g_lan_host && g_idle_ticks == 332) {
+            WAWindow* start_btn = find_visible_ctrl(p, 7017u);
+            if (start_btn) {
+                int32_t sx = 0, sy = 0;
+                wa_ui_get_window_origin(p, start_btn->hwnd, &sx, &sy);
+                wa_inject_mouse_button(p, 0, false, sx + start_btn->w / 2, sy + start_btn->h / 2);
+            }
+        } else if (!g_match_started && g_idle_ticks > 160 && g_last_w >= 800 && g_last_h >= 600 &&
+                   count_bright_pixels(0, 0, 800, 600) > 100000u) {
+            bool dlg_vis = false;
+            for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+                if (p->windows[i].used && p->windows[i].is_dialog && p->windows[i].visible) { dlg_vis = true; break; }
+            }
+            if (!dlg_vis) {
+                g_match_started = true;
+                g_match_start_tick = g_idle_ticks;
+                uint8_t nteams = mem_rd8(p->cpu.mem, 0x0087d3f8u + 0x48cu);
+                printf("[%s] LIVE LAN MATCH STARTED at tick=%u (%ux%u, nteams=%u)!\n",
+                       g_lan_host ? "WA LanHost" : "WA LanJoin", g_idle_ticks, g_last_w, g_last_h, (unsigned)nteams);
+                fflush(stdout);
+                if (nteams < 2u) {
+                    fprintf(stderr, "[%s] FAIL: LAN match started with <2 teams (%u)!\n",
+                            g_lan_host ? "WA LanHost" : "WA LanJoin", (unsigned)nteams);
+                    exit(44);
+                }
+            }
+        } else if (g_match_started) {
+            unsigned dt = g_idle_ticks - g_match_start_tick;
+            if (dt == 60) {
+                save_shot(g_lan_host ? "lan_host_in_match.ppm" : "lan_join_in_match.ppm");
+                // Verify worms are actually alive in-match (did NOT immediately end to Next Match!)
+                if (!p->in_game_opengl || g_last_w < 800) {
+                    fprintf(stderr, "[%s] FAIL: LAN match ended prematurely before tick+60!\n",
+                            g_lan_host ? "WA LanHost" : "WA LanJoin");
+                    exit(45);
+                }
+                printf("[%s] PASS: Live LAN match running at tick+60 with worms active!\n",
+                       g_lan_host ? "WA LanHost" : "WA LanJoin");
+                fflush(stdout);
+                if (g_lan_host) {
+                    // Test Esc -> Quit The Game -> Yes in live LAN match!
+                    wa_inject_key(p, 0x1bu, true);
+                }
+            } else if (g_lan_host && dt == 62) {
+                wa_inject_key(p, 0x1bu, false);
+            } else if (g_lan_host && dt == 80) {
+                int32_t qx = 0, qy = 0;
+                if (!get_esc_btn_center(p, 0x30u, 2u, &qx, &qy)) {
+                    fprintf(stderr, "[WA LanHost] FAIL: Quit The Game button not found in LAN Esc menu!\n");
+                    exit(46);
+                }
+                printf("[WA LanHost] Clicking LAN Esc 'Quit The Game' at (%d, %d)...\n", qx, qy);
+                fflush(stdout);
+                wa_inject_mouse_move(p, qx, qy);
+                wa_inject_mouse_button(p, 0, true, qx, qy);
+            } else if (g_lan_host && dt == 84) {
+                wa_inject_mouse_button(p, 0, false, 60, 220);
+            } else if (g_lan_host && dt == 100) {
+                int32_t yx = 0, yy = 0;
+                uint32_t estate = 0;
+                if (!wa_ui_get_esc_menu_rect(p, NULL, NULL, NULL, NULL, &estate) || estate != 2u ||
+                    !get_esc_btn_center(p, 0x38u, 0u, &yx, &yy)) {
+                    fprintf(stderr, "[WA LanHost] FAIL: LAN Quit confirm 'Are You Sure?' slid up or missing (state=%u)!\n", estate);
+                    exit(47);
+                }
+                save_shot("lan_host_esc_quit_confirm.ppm");
+                printf("[WA LanHost] Confirming LAN Quit YES at (%d, %d)...\n", yx, yy);
+                fflush(stdout);
+                wa_inject_mouse_move(p, yx, yy);
+                wa_inject_mouse_button(p, 0, true, yx, yy);
+            } else if (g_lan_host && dt == 103) {
+                wa_inject_mouse_button(p, 0, false, 60, 260);
+            } else if (g_lan_host && dt > 108 && g_last_w == 640 && g_last_h == 480) {
+                bool dlg_vis = false;
+                for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+                    if (p->windows[i].used && p->windows[i].is_dialog && p->windows[i].visible) { dlg_vis = true; break; }
+                }
+                if (dlg_vis) {
+                    save_shot("lan_host_after_quit.ppm");
+                    printf("[WA LanHost] PASS: LAN match Esc -> Quit The Game -> Yes returned cleanly to frontend!\n");
+                    fflush(stdout);
+                    longjmp(g_exit_jmp, 1);
+                }
+            } else if (!g_lan_host && dt >= 130) {
+                printf("[WA LanJoin] PASS: LAN client survived live match + host quit cleanly!\n");
+                fflush(stdout);
+                longjmp(g_exit_jmp, 1);
+            } else if (dt >= 260) {
+                fprintf(stderr, "[%s] FAIL: Timed out waiting for LAN Quit return to frontend!\n",
+                        g_lan_host ? "WA LanHost" : "WA LanJoin");
+                exit(48);
+            }
+        } else if (g_idle_ticks >= 2500) {
+            save_shot(g_lan_host ? "lan_host_timeout.ppm" : "lan_join_timeout.ppm");
+            fprintf(stderr, "[%s] FAIL: Timed out waiting for LAN match start (ticks=%u, presents=%llu)\n",
+                    g_lan_host ? "WA LanHost" : "WA LanJoin", g_idle_ticks, (unsigned long long)p->present_count);
+            exit(49);
         }
         return;
     }
@@ -476,17 +739,54 @@ static void on_idle(WAProcess* p) {
             wa_inject_mouse_button(p, 0, false, 197, 186);
         } else if (g_idle_ticks == 85) {
             if (has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Single Player did not open\n"); exit(21); }
-            wa_inject_key(p, 0x1bu, true);
+            // Enter Deathmatch (bottom-right skull button in Single Player menu at (450, 290))
+            printf("[WA ModesSmoke] Entering Deathmatch (450, 290)...\n"); fflush(stdout);
+            wa_inject_mouse_move(p, 450, 290);
+            wa_inject_mouse_button(p, 0, true, 450, 290);
         } else if (g_idle_ticks == 87) {
+            wa_inject_mouse_button(p, 0, false, 450, 290);
+        } else if (g_idle_ticks == 115) {
+            WAWindow* dm_start = find_visible_ctrl(p, 1392u);
+            WAWindow* dm_cancel = find_visible_ctrl(p, 1393u);
+            if (!dm_start || !dm_cancel) {
+                fprintf(stderr, "[WA ModesSmoke] FAIL: Deathmatch dialog (1392/1393) did not open!\n");
+                exit(29);
+            }
+            save_shot("deathmatch_screen.ppm");
+            // Verify disabled START (if no team selected) cannot launch match, then click CANCEL (1393)
+            if (!dm_start->enabled) {
+                int32_t sx = 0, sy = 0;
+                wa_ui_get_window_origin(p, dm_start->hwnd, &sx, &sy);
+                wa_inject_mouse_move(p, sx + dm_start->w / 2, sy + dm_start->h / 2);
+                wa_inject_mouse_button(p, 0, true, sx + dm_start->w / 2, sy + dm_start->h / 2);
+                wa_inject_mouse_button(p, 0, false, sx + dm_start->w / 2, sy + dm_start->h / 2);
+            }
+            int32_t cx = 0, cy = 0;
+            wa_ui_get_window_origin(p, dm_cancel->hwnd, &cx, &cy);
+            cx += dm_cancel->w / 2; cy += dm_cancel->h / 2;
+            printf("[WA ModesSmoke] Deathmatch verified! Clicking CANCEL at (%d, %d)...\n", cx, cy); fflush(stdout);
+            wa_inject_mouse_move(p, cx, cy);
+            wa_inject_mouse_button(p, 0, true, cx, cy);
+        } else if (g_idle_ticks == 117) {
+            WAWindow* dm_cancel = find_visible_ctrl(p, 1393u);
+            if (dm_cancel) {
+                int32_t cx = 0, cy = 0;
+                wa_ui_get_window_origin(p, dm_cancel->hwnd, &cx, &cy);
+                wa_inject_mouse_button(p, 0, false, cx + dm_cancel->w / 2, cy + dm_cancel->h / 2);
+            }
+        } else if (g_idle_ticks == 145) {
+            if (find_visible_ctrl(p, 1392u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Deathmatch CANCEL did not return!\n"); exit(30); }
+            wa_inject_key(p, 0x1bu, true);
+        } else if (g_idle_ticks == 147) {
             wa_inject_key(p, 0x1bu, false);
-        } else if (g_idle_ticks == 120) {
+        } else if (g_idle_ticks == 175) {
             if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Single Player to Main Menu!\n"); exit(22); }
-            printf("[WA ModesSmoke] Esc returned to Main Menu! Entering Multiplay (443, 186)...\n"); fflush(stdout);
+            printf("[WA ModesSmoke] Deathmatch + Single Player returned to Main Menu! Entering Multiplay (443, 186)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 443, 186);
             wa_inject_mouse_button(p, 0, true, 443, 186);
-        } else if (g_idle_ticks == 122) {
+        } else if (g_idle_ticks == 177) {
             wa_inject_mouse_button(p, 0, false, 443, 186);
-        } else if (g_idle_ticks == 160) {
+        } else if (g_idle_ticks == 215) {
             if (has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Multiplay did not open\n"); exit(23); }
             save_shot("multiplay_lobby.ppm");
             uint32_t start_px = count_bright_pixels(360, 352, 624, 391);
@@ -503,20 +803,20 @@ static void on_idle(WAProcess* p) {
             // Click Scheme ComboBox to exercise sub_416260 (verifies 0x00416372 ASCII-seed crash is gone!)
             wa_inject_mouse_move(p, 158, 271);
             wa_inject_mouse_button(p, 0, true, 158, 271);
-        } else if (g_idle_ticks == 162) {
+        } else if (g_idle_ticks == 217) {
             wa_inject_mouse_button(p, 0, false, 158, 271);
-        } else if (g_idle_ticks == 175) {
+        } else if (g_idle_ticks == 230) {
             // Dismiss ComboBox dropdown and click Multiplay's actual Exit button (555, 433)
             // — overlaps Main Menu QUIT (425..563, 429..466) to prove zero click-through/bounce!
             wa_inject_mouse_button(p, 0, true, 158, 271);
-        } else if (g_idle_ticks == 177) {
+        } else if (g_idle_ticks == 232) {
             wa_inject_mouse_button(p, 0, false, 158, 271);
-        } else if (g_idle_ticks == 185) {
+        } else if (g_idle_ticks == 240) {
             wa_inject_mouse_move(p, 555, 433);
             wa_inject_mouse_button(p, 0, true, 555, 433);
-        } else if (g_idle_ticks == 187) {
+        } else if (g_idle_ticks == 242) {
             wa_inject_mouse_button(p, 0, false, 555, 433);
-        } else if (g_idle_ticks == 240) {
+        } else if (g_idle_ticks == 295) {
             if (!has_visible_ctrl(p, 1753u) || p->quit_posted) {
                 fprintf(stderr, "[WA ModesSmoke] FAIL: Multiplay Exit button bounced or quit (mm=%d quit=%d)!\n",
                         (int)has_visible_ctrl(p, 1753u), (int)p->quit_posted);
@@ -525,45 +825,45 @@ static void on_idle(WAProcess* p) {
             printf("[WA ModesSmoke] Multiplay Exit returned cleanly to Main Menu (zero bounce)! Entering Network/Wi-Fi (197, 342)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 197, 342);
             wa_inject_mouse_button(p, 0, true, 197, 342);
-        } else if (g_idle_ticks == 242) {
+        } else if (g_idle_ticks == 297) {
             wa_inject_mouse_button(p, 0, false, 197, 342);
-        } else if (g_idle_ticks == 278) {
+        } else if (g_idle_ticks == 333) {
             save_shot("network_screen.ppm");
             printf("[WA ModesSmoke] Clicking LAN Icon (174, 120)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 174, 120);
             wa_inject_mouse_button(p, 0, true, 174, 120);
-        } else if (g_idle_ticks == 280) {
+        } else if (g_idle_ticks == 335) {
             wa_inject_mouse_button(p, 0, false, 174, 120);
-        } else if (g_idle_ticks == 320) {
+        } else if (g_idle_ticks == 375) {
             save_shot("wifi_lan_lobby.ppm");
             wa_inject_key(p, 0x1bu, true);
-        } else if (g_idle_ticks == 322) {
+        } else if (g_idle_ticks == 377) {
             wa_inject_key(p, 0x1bu, false);
-        } else if (g_idle_ticks == 355) {
+        } else if (g_idle_ticks == 410) {
             wa_inject_key(p, 0x1bu, true);
-        } else if (g_idle_ticks == 357) {
+        } else if (g_idle_ticks == 412) {
             wa_inject_key(p, 0x1bu, false);
-        } else if (g_idle_ticks == 395) {
+        } else if (g_idle_ticks == 450) {
             if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Network to Main Menu!\n"); exit(28); }
             printf("[WA ModesSmoke] Esc returned to Main Menu! Entering Options (443, 342)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 443, 342);
             wa_inject_mouse_button(p, 0, true, 443, 342);
-        } else if (g_idle_ticks == 397) {
+        } else if (g_idle_ticks == 452) {
             wa_inject_mouse_button(p, 0, false, 443, 342);
-        } else if (g_idle_ticks == 435) {
+        } else if (g_idle_ticks == 490) {
             if (has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Options did not open\n"); exit(25); }
             // Click Options' Back button at (549, 438) — overlaps Main Menu QUIT (425..563, 429..466)!
             wa_inject_mouse_move(p, 549, 438);
             wa_inject_mouse_button(p, 0, true, 549, 438);
-        } else if (g_idle_ticks == 437) {
+        } else if (g_idle_ticks == 492) {
             wa_inject_mouse_button(p, 0, false, 549, 438);
-        } else if (g_idle_ticks == 500) {
+        } else if (g_idle_ticks == 555) {
             if (!has_visible_ctrl(p, 1753u) || p->quit_posted) {
                 fprintf(stderr, "[WA ModesSmoke] FAIL: Options Back bounced or quit (mm=%d quit=%d)!\n",
                         (int)has_visible_ctrl(p, 1753u), (int)p->quit_posted);
                 exit(26);
             }
-            printf("[WA ModesSmoke] PASS: Single Player, Multiplay (+Exit button, zero bounce), Network (Wi-Fi/LAN lobby!), Options (+Back over Main Menu QUIT, zero bounce) (presents=%llu)\n",
+            printf("[WA ModesSmoke] PASS: Single Player + Deathmatch + Multiplay + Network + Options (presents=%llu)\n",
                    (unsigned long long)p->present_count);
             fflush(stdout);
             longjmp(g_exit_jmp, 1);

@@ -103,6 +103,7 @@ typedef struct {
     bool esc_menu_open;
     uint32_t esc_state;
     int32_t esc_x, esc_y, esc_w, esc_h;
+    int32_t esc_ux, esc_uy, esc_uw, esc_uh;
     bool can_switch_worm;
     bool targeting_mode;
     int32_t wp_slide_t;
@@ -307,8 +308,10 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     WAWeaponPanelInfo wpi;
     bool wp_open_now = in_match_now && wa_ui_get_weapon_panel_info(p, &wpi);
     int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+    int32_t eux = 0, euy = 0, euw = 0, euh = 0;
     uint32_t estate = 0;
-    bool esc_open_now = in_match_now && wa_ui_get_esc_menu_rect(p, &ex, &ey, &ew, &eh, &estate);
+    bool esc_open_now = in_match_now && wa_ui_get_esc_menu_union_rect(
+        p, &ex, &ey, &ew, &eh, &eux, &euy, &euw, &euh, &estate);
     bool can_switch_now = in_match_now && wa_ui_can_switch_worm(p);
     bool targeting_now = in_match_now && wa_ui_is_targeting_mode(p);
 
@@ -331,6 +334,7 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     s->esc_menu_open = esc_open_now;
     s->esc_state = esc_open_now ? estate : 0u;
     s->esc_x = ex; s->esc_y = ey; s->esc_w = ew; s->esc_h = eh;
+    s->esc_ux = eux; s->esc_uy = euy; s->esc_uw = euw; s->esc_uh = euh;
     s->can_switch_worm = can_switch_now;
     s->targeting_mode = targeting_now;
     if (wp_open_now) {
@@ -1248,20 +1252,26 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeGetEscMenuRect(
     uint32_t fw = s->fb_w ? s->fb_w : 640u;
     uint32_t fh = s->fb_h ? s->fb_h : 480u;
     int32_t ex = s->esc_x, ey = s->esc_y, ew = s->esc_w, eh = s->esc_h;
+    int32_t eux = s->esc_ux, euy = s->esc_uy, euw = s->esc_uw, euh = s->esc_uh;
     pthread_mutex_unlock(&s->fb_lock);
 
     if (!open || vw <= 0 || vh <= 0 || ew <= 0 || eh <= 0) return JNI_FALSE;
     float top_y = (float)(sh - (vy + vh));
     float sx = (float)vw / (float)fw;
     float sy = (float)vh / (float)fh;
-    jfloat rect[5] = {
+    jfloat rect[9] = {
         (float)vx + (float)ex * sx,
         top_y + (float)ey * sy,
         (float)vx + (float)(ex + ew) * sx,
         top_y + (float)(ey + eh) * sy,
-        (float)estate
+        (float)estate,
+        (float)vx + (float)eux * sx,
+        top_y + (float)euy * sy,
+        (float)vx + (float)(eux + euw) * sx,
+        top_y + (float)(euy + euh) * sy
     };
-    (*env)->SetFloatArrayRegion(env, outRect, 0, 5, rect);
+    jsize len = (*env)->GetArrayLength(env, outRect);
+    (*env)->SetFloatArrayRegion(env, outRect, 0, len >= 9 ? 9 : 5, rect);
     return JNI_TRUE;
 }
 

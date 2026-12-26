@@ -214,12 +214,12 @@ bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va) {
     if (va == WA_PROC_BUTTON) {
         if (msg == 0x00f0u) res = w ? w->btn_check_state : 0u; // BM_GETCHECK
         else if (msg == 0x00f1u) { if (w) { w->btn_check_state = wp; w->needs_paint = true; } res = 0u; } // BM_SETCHECK
-        else if (msg == 0x00f2u) res = 0u; // BM_GETSTATE
-        else if (msg == 0x00f3u) res = 0u; // BM_SETSTATE
+        else if (msg == 0x00f2u) res = w ? ((w->btn_check_state & 3u) | (w->btn_pressed ? 4u : 0u)) : 0u; // BM_GETSTATE
+        else if (msg == 0x00f3u) { if (w) { w->btn_pressed = (wp != 0); w->needs_paint = true; } res = 0u; } // BM_SETSTATE
         else if (msg == 0x00f4u) { if (w) w->style = (w->style & ~0xffffu) | (wp & 0xffffu); res = 0u; } // BM_SETSTYLE
-        else if (msg == 0x00f5u) { if (w) notify_parent_cmd(p, w, 0u); res = 0u; } // BM_CLICK
+        else if (msg == 0x00f5u) { if (w && w->enabled) notify_parent_cmd(p, w, 0u); res = 0u; } // BM_CLICK
         else if (msg == 0x00f7u) { if (w) w->hbitmap = lp; res = 0u; } // BM_SETIMAGE
-        else if (msg == 0x0201u) { // WM_LBUTTONDOWN
+        else if (msg == 0x0201u || msg == 0x0203u) { // WM_LBUTTONDOWN / WM_LBUTTONDBLCLK
             if (w && w->enabled) {
                 w->btn_pressed = true;
                 p->capture_hwnd = hwnd;
@@ -543,6 +543,28 @@ void wa_dump_window_tree(WAProcess* p) {
     fflush(stdout);
 }
 
+static bool is_window_enabled_tree(WAProcess* p, uint32_t hwnd) {
+    uint32_t cur = hwnd;
+    for (int depth = 0; depth < 16 && cur; depth++) {
+        WAWindow* w = find_win(p, cur);
+        if (!w) return false;
+        if (!w->enabled || (w->style & 0x08000000u) != 0u) return false;
+        cur = w->parent;
+    }
+    return true;
+}
+
+static void release_capture_if_window_or_child(WAProcess* p, uint32_t hwnd) {
+    if (!p->capture_hwnd || !hwnd) return;
+    uint32_t cur = p->capture_hwnd;
+    for (int depth = 0; depth < 16 && cur; depth++) {
+        if (cur == hwnd) { p->capture_hwnd = 0; return; }
+        WAWindow* w = find_win(p, cur);
+        if (!w) break;
+        cur = w->parent;
+    }
+}
+
 static uint32_t hit_test_window_at(WAProcess* p, int32_t x, int32_t y, bool use_capture) {
     if (use_capture && p->capture_hwnd && find_win(p, p->capture_hwnd)) return p->capture_hwnd;
     uint32_t best = p->main_hwnd;
@@ -565,6 +587,8 @@ static uint32_t hit_test_window_at(WAProcess* p, int32_t x, int32_t y, bool use_
         if (!vis) continue;
         // Authentic Win32: BS_GROUPBOX (BUTTON style & 0x0F == 7) returns HTTRANSPARENT!
         if (w->ctrl_kind == WA_CTRL_BUTTON && (w->style & 0x0fu) == 7u) continue;
+        // Authentic Win32: unsubclassed STATIC without SS_NOTIFY (0x0100) returns HTTRANSPARENT!
+        if (w->ctrl_kind == WA_CTRL_STATIC && w->wndproc == WA_PROC_STATIC && !(w->style & 0x0100u)) continue;
         int32_t ox = 0, oy = 0;
         wa_ui_get_window_origin(p, w->hwnd, &ox, &oy);
         if (x >= ox && x < ox + w->w && y >= oy && y < oy + w->h) {
@@ -668,8 +692,10 @@ bool wa_ui_is_esc_menu_open(WAProcess* p) {
     return esc_state == 1u || esc_state == 2u;
 }
 
-bool wa_ui_get_esc_menu_rect(WAProcess* p, int32_t* out_x, int32_t* out_y,
-                             int32_t* out_w, int32_t* out_h, uint32_t* out_state) {
+bool wa_ui_get_esc_menu_union_rect(WAProcess* p,
+                                   int32_t* out_x, int32_t* out_y, int32_t* out_w, int32_t* out_h,
+                                   int32_t* out_ux, int32_t* out_uy, int32_t* out_uw, int32_t* out_uh,
+                                   uint32_t* out_state) {
     uint32_t game_env = 0;
     uint32_t session = wa_get_in_match_session(p, NULL, &game_env);
     if (!session || !game_env) return false;
@@ -705,6 +731,10 @@ bool wa_ui_get_esc_menu_rect(WAProcess* p, int32_t* out_x, int32_t* out_y,
         if (out_y) *out_y = oy1;
         if (out_w) *out_w = w30;
         if (out_h) *out_h = h30;
+        if (out_ux) *out_ux = ox1;
+        if (out_uy) *out_uy = oy1;
+        if (out_uw) *out_uw = w30;
+        if (out_uh) *out_uh = h30;
     } else {
         if (w38 <= 0 || h38 <= 0) return false;
         int32_t ox2 = ox1 + (w30 - w38) / 2;
@@ -714,9 +744,23 @@ bool wa_ui_get_esc_menu_rect(WAProcess* p, int32_t* out_x, int32_t* out_y,
         if (out_y) *out_y = oy2;
         if (out_w) *out_w = w38;
         if (out_h) *out_h = h38;
+        int32_t ux0 = (w30 > 0 && ox1 < ox2) ? ox1 : ox2;
+        int32_t uy0 = (h30 > 0 && oy1 < oy2) ? oy1 : oy2;
+        int32_t ux1 = (w30 > 0 && (ox1 + w30) > (ox2 + w38)) ? (ox1 + w30) : (ox2 + w38);
+        int32_t uy1 = (h30 > 0 && (oy1 + h30) > (oy2 + h38)) ? (oy1 + h30) : (oy2 + h38);
+        if (out_ux) *out_ux = ux0;
+        if (out_uy) *out_uy = uy0;
+        if (out_uw) *out_uw = ux1 - ux0;
+        if (out_uh) *out_uh = uy1 - uy0;
     }
     if (out_state) *out_state = esc_state;
     return true;
+}
+
+bool wa_ui_get_esc_menu_rect(WAProcess* p, int32_t* out_x, int32_t* out_y,
+                             int32_t* out_w, int32_t* out_h, uint32_t* out_state) {
+    return wa_ui_get_esc_menu_union_rect(p, out_x, out_y, out_w, out_h,
+                                         NULL, NULL, NULL, NULL, out_state);
 }
 
 bool wa_ui_can_switch_worm(WAProcess* p) {
@@ -984,7 +1028,7 @@ void wa_inject_mouse_move(WAProcess* p, int32_t x, int32_t y) {
     p->mouse_x = x; p->mouse_y = y;
     wa_ui_sync_in_match_cursor(p, x, y);
     uint32_t target = hit_test_window(p, x, y);
-    if (!target) return;
+    if (!target || !is_window_enabled_tree(p, target)) return;
     int32_t ox = 0, oy = 0;
     wa_ui_get_window_origin(p, target, &ox, &oy);
     uint32_t lp = ((uint32_t)((y - oy) & 0xffff) << 16) | (uint32_t)((x - ox) & 0xffff);
@@ -1008,17 +1052,28 @@ void wa_inject_mouse_move(WAProcess* p, int32_t x, int32_t y) {
 bool wa_ui_is_point_in_edit(WAProcess* p, int32_t x, int32_t y) {
     uint32_t target = hit_test_window(p, x, y);
     WAWindow* w = find_win(p, target);
-    return w && w->ctrl_kind == WA_CTRL_EDIT && w->visible && w->enabled && !(w->style & 0x0800u);
+    return w && w->ctrl_kind == WA_CTRL_EDIT && w->visible && is_window_enabled_tree(p, target) && !(w->style & 0x0800u);
 }
 
 void wa_inject_mouse_button(WAProcess* p, int button, bool down, int32_t x, int32_t y) {
     p->mouse_x = x; p->mouse_y = y;
-    wa_ui_sync_in_match_cursor(p, x, y);
+    // Never overwrite Esc confirm dialog (dlg 0x38) cursor on button-UP release
+    // after a dlg 0x30 tap switched esc_state 1 -> 2!
+    if (down || !wa_ui_is_esc_menu_open(p)) {
+        wa_ui_sync_in_match_cursor(p, x, y);
+    }
     uint32_t mk = (button == 0) ? 1u : 2u; // MK_LBUTTON=1, MK_RBUTTON=2
     if (down) p->mouse_buttons |= mk; else p->mouse_buttons &= ~mk;
     p->key_state[(button == 0) ? 0x01 : 0x02] = down ? 0x80 : 0x00;
     uint32_t target = hit_test_window(p, x, y);
     if (!target) return;
+    // Authentic Win32: disabled controls (and children of disabled windows) NEVER receive
+    // mouse clicks! Blocking here prevents disabled LAN 'Start the game', Multiplay 'START',
+    // Deathmatch 'START'/worm bars, etc. from firing subclassed CWormButton clicks.
+    if (!is_window_enabled_tree(p, target)) {
+        if (!down && p->capture_hwnd == target) p->capture_hwnd = 0;
+        return;
+    }
     // The Network screen button below the two-PC icon originally toggled TCP/IP <-> IPX/SPX.
     // On Android (TCP/IP only), keep [0x007c0d58]=1 and route clicks on "Open Wi-Fi / LAN"
     // straight to the two-PC LAN Lobby button directly above it so users never break Wi-Fi!
@@ -1070,17 +1125,27 @@ void wa_inject_mouse_button(WAProcess* p, int button, bool down, int32_t x, int3
 
 void wa_inject_mouse_dblclk(WAProcess* p, int button, int32_t x, int32_t y) {
     p->mouse_x = x; p->mouse_y = y;
+    uint32_t mk = (button == 0) ? 1u : 2u;
+    p->mouse_buttons |= mk;
+    p->key_state[(button == 0) ? 0x01 : 0x02] = 0x80;
     uint32_t target = hit_test_window(p, x, y);
-    if (!target) return;
+    if (!target || !is_window_enabled_tree(p, target)) return;
     int32_t ox = 0, oy = 0;
     wa_ui_get_window_origin(p, target, &ox, &oy);
     uint32_t lp = ((uint32_t)((y - oy) & 0xffff) << 16) | (uint32_t)((x - ox) & 0xffff);
-    wa_post_msg(p, target, (button == 0) ? 0x0203u : 0x0206u, p->mouse_buttons, lp);
+    // Unsubclassed standard BUTTON controls lack CS_DBLCLKS in Win32 -> deliver normal DOWN
+    // so rapid taps on OK/Cancel/stepper buttons are never dropped.
+    WAWindow* tw = find_win(p, target);
+    bool is_std_btn = (tw && tw->ctrl_kind == WA_CTRL_BUTTON && tw->wndproc == WA_PROC_BUTTON);
+    uint32_t msg = is_std_btn
+        ? ((button == 0) ? 0x0201u : 0x0204u)
+        : ((button == 0) ? 0x0203u : 0x0206u);
+    wa_post_msg(p, target, msg, p->mouse_buttons, lp);
 }
 
 void wa_inject_mouse_wheel(WAProcess* p, int32_t delta, int32_t x, int32_t y) {
     uint32_t target = hit_test_window(p, x, y);
-    if (!target) return;
+    if (!target || !is_window_enabled_tree(p, target)) return;
     uint32_t wp = ((uint32_t)(delta & 0xffff) << 16) | (p->mouse_buttons & 0xffffu);
     uint32_t lp = ((uint32_t)(y & 0xffff) << 16) | (uint32_t)(x & 0xffff);
     wa_post_msg(p, target, 0x020au, wp, lp);
@@ -1643,7 +1708,17 @@ bool wa_user32_call(WAProcess* p, const char* name) {
         uint32_t old = 0u;
         if (w) {
             if (idx == -4) { old = w->wndproc; if (set) w->wndproc = nv; }
-            else if (idx == -16) { old = w->style; if (set) w->style = nv; }
+            else if (idx == -16) {
+                old = w->style;
+                if (set) {
+                    w->style = nv;
+                    w->enabled = (nv & 0x08000000u) == 0u;
+                    if (!w->enabled) {
+                        w->btn_pressed = false;
+                        release_capture_if_window_or_child(p, w->hwnd);
+                    }
+                }
+            }
             else if (idx == -20) { old = w->ex_style; if (set) w->ex_style = nv; }
             else if (idx == -21) { old = w->user_data; if (set) w->user_data = nv; }
             else if (idx == -12) { old = w->ctrl_id; if (set) w->ctrl_id = nv; }
@@ -1922,6 +1997,13 @@ bool wa_user32_call(WAProcess* p, const char* name) {
             prev_disabled = w->enabled ? 0u : 1u;
             bool changed = (w->enabled != (en != 0));
             w->enabled = (en != 0);
+            if (en) {
+                w->style &= ~0x08000000u;
+            } else {
+                w->style |= 0x08000000u;
+                w->btn_pressed = false;
+                release_capture_if_window_or_child(p, w->hwnd);
+            }
             if (changed) {
                 wa_call_wndproc(p, w->wndproc, w->hwnd, 0x000au, en ? 1u : 0u, 0u); // WM_ENABLE
                 mark_window_and_parent_dirty(p, w, false);

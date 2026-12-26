@@ -144,9 +144,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private val logoRectBuf = FloatArray(4)
     private val vpRectBuf = FloatArray(4)
     private val wpRectBuf = FloatArray(8)
-    private val escRectBuf = FloatArray(5)
+    private val escRectBuf = FloatArray(9)
     private var escDragging = false
     private var escDragState = 0
+    private var escTouchStartedInside = false
+    private var escTouchDownState = 0
     private var backCallback: OnBackInvokedCallback? = null
     private var exitDialog: AlertDialog? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -778,18 +780,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
 
             if (escMenuOpen) {
-                // Direct 1-tap buttons + live Volume slider dragging on WA's native Esc Pause / Confirm menu
+                // Direct 1-tap buttons + live Volume slider dragging on WA's native Esc Pause / Confirm menu.
+                // Never fire VK_ESCAPE on ACTION_UP if the touch started inside the Esc Pause or Confirm
+                // panel — otherwise tapping "Quit The Game" / "Force Sudden Death" / "Surrender" transitions
+                // esc_state 1 -> 2, and a micro-move before lift would fire VK_ESCAPE and slide "Are You Sure?"
+                // right back up!
                 when (action) {
                     MotionEvent.ACTION_DOWN -> {
                         activePointerId = event.getPointerId(0)
                         val hasRect = nativeGetEscMenuRect(sessionId, escRectBuf)
                         val pad = 10f * density
-                        val inside = hasRect &&
+                        val curState = if (hasRect) escRectBuf[4].roundToInt() else 0
+                        val insideActive = hasRect &&
                             event.x >= escRectBuf[0] - pad && event.x <= escRectBuf[2] + pad &&
                             event.y >= escRectBuf[1] - pad && event.y <= escRectBuf[3] + pad
-                        if (inside) {
+                        val insideUnion = hasRect &&
+                            event.x >= escRectBuf[5] - pad && event.x <= escRectBuf[7] + pad &&
+                            event.y >= escRectBuf[6] - pad && event.y <= escRectBuf[8] + pad
+                        escTouchDownState = curState
+                        escTouchStartedInside = insideActive || insideUnion
+                        if (insideActive) {
                             escDragging = true
-                            escDragState = escRectBuf[4].roundToInt()
+                            escDragState = curState
                             val (gx, gy) = mapPoint(event.x, event.y)
                             surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                             nativeSendMouseMove(sessionId, gx, gy)
@@ -803,8 +815,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     MotionEvent.ACTION_MOVE -> {
                         val idx = event.findPointerIndex(activePointerId)
                         if (idx >= 0 && escDragging) {
-                            // If a button click switched escState (e.g., Pause -> Are You Sure?),
-                            // release drag so the user must lift and tap YES/NO deliberately.
+                            // If a button click switched escState (e.g., Pause -> Are You Sure?, or Yes -> Closed),
+                            // release drag cleanly while keeping escTouchStartedInside=true so lift never sends ESC.
                             val nowState = if (nativeGetEscMenuRect(sessionId, escRectBuf)) {
                                 escRectBuf[4].roundToInt()
                             } else 0
@@ -827,12 +839,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                             val sy = if (idx >= 0) event.getY(idx) else event.y
                             val (gx, gy) = mapPoint(sx, sy)
                             nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
-                        } else if (action == MotionEvent.ACTION_UP) {
-                            // Tapping empty space outside the Esc panel cleanly resumes / goes back
-                            tapKey(TouchHudView.VK_ESCAPE)
+                        } else if (action == MotionEvent.ACTION_UP && !escTouchStartedInside) {
+                            // Tapping empty space outside BOTH the Pause & Confirm panels cleanly resumes / goes back
+                            val nowState = if (nativeGetEscMenuRect(sessionId, escRectBuf)) {
+                                escRectBuf[4].roundToInt()
+                            } else 0
+                            if (nowState != 0 && nowState == escTouchDownState) {
+                                tapKey(TouchHudView.VK_ESCAPE)
+                            }
                         }
                         escDragging = false
                         escDragState = 0
+                        escTouchStartedInside = false
+                        escTouchDownState = 0
                         activePointerId = MotionEvent.INVALID_POINTER_ID
                         return true
                     }
