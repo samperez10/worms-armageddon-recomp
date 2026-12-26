@@ -75,6 +75,46 @@ uint32_t wa_call_wndproc(WAProcess* p, uint32_t proc_va, uint32_t hwnd, uint32_t
 
 static void destroy_window_recursive(WAProcess* p, uint32_t hwnd);
 
+static const char* maybe_relabel_wifi_text(const char* s) {
+    if (!s) return "";
+    if (!strcasecmp(s, "TCP/IP")) return "Wi-Fi / LAN";
+    if (!strcasecmp(s, "Direct TCP/IP")) return "Join by Wi-Fi IP";
+    return s;
+}
+
+static void mark_window_and_parent_dirty(WAProcess* p, WAWindow* w, bool also_main) {
+    if (w) {
+        w->needs_paint = true;
+        if (w->parent) {
+            WAWindow* par = find_win(p, w->parent);
+            if (par) par->needs_paint = true;
+        }
+    }
+    if (also_main && p->main_hwnd) {
+        WAWindow* mw = find_win(p, p->main_hwnd);
+        if (mw) mw->needs_paint = true;
+    }
+}
+
+static void send_set_window_text(WAProcess* p, WAWindow* w, uint32_t str_va) {
+    if (!w) return;
+    const char* raw = str_va ? (const char*)(p->cpu.mem + str_va) : "";
+    const char* mapped = maybe_relabel_wifi_text(raw);
+    snprintf(w->text, sizeof(w->text), "%s", mapped);
+    if (mapped != raw) {
+        size_t len = strlen(mapped) + 1u;
+        uint32_t tmp_va = wa_heap_alloc(p, (uint32_t)len, false);
+        if (tmp_va) {
+            memcpy(p->cpu.mem + tmp_va, mapped, len);
+            wa_call_wndproc(p, w->wndproc, w->hwnd, 0x000cu, 0u, tmp_va);
+            wa_heap_free(p, tmp_va);
+        }
+    } else if (str_va) {
+        wa_call_wndproc(p, w->wndproc, w->hwnd, 0x000cu, 0u, str_va);
+    }
+    mark_window_and_parent_dirty(p, w, false);
+}
+
 static uint32_t def_window_proc(WAProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     WAWindow* w = find_win(p, hwnd);
     switch (msg) {
@@ -85,7 +125,11 @@ static uint32_t def_window_proc(WAProcess* p, uint32_t hwnd, uint32_t msg, uint3
         return 0u;
     case 0x0014u: return 1u; // WM_ERASEBKGND
     case 0x000cu: // WM_SETTEXT
-        if (w && lp) snprintf(w->text, sizeof(w->text), "%s", (const char*)(p->cpu.mem + lp));
+        if (w && lp) {
+            const char* mapped = maybe_relabel_wifi_text((const char*)(p->cpu.mem + lp));
+            snprintf(w->text, sizeof(w->text), "%s", mapped);
+            w->needs_paint = true;
+        }
         return 1u;
     case 0x000du: // WM_GETTEXT
         if (w && lp && wp > 0) {
@@ -483,6 +527,8 @@ static uint32_t hit_test_window(WAProcess* p, int32_t x, int32_t y) {
             cur = par->parent;
         }
         if (!vis) continue;
+        // Authentic Win32: BS_GROUPBOX (BUTTON style & 0x0F == 7) returns HTTRANSPARENT!
+        if (w->ctrl_kind == WA_CTRL_BUTTON && (w->style & 0x0fu) == 7u) continue;
         int32_t ox = 0, oy = 0;
         wa_ui_get_window_origin(p, w->hwnd, &ox, &oy);
         if (x >= ox && x < ox + w->w && y >= oy && y < oy + w->h) {
@@ -633,7 +679,7 @@ void wa_ui_get_window_origin(WAProcess* p, uint32_t hwnd, int32_t* out_x, int32_
     for (int depth = 0; depth < 8 && cur; depth++) {
         WAWindow* w = find_win(p, cur);
         if (!w) break;
-        if (w->parent) { ox += w->x; oy += w->y; }
+        if (w->hwnd != p->main_hwnd) { ox += w->x; oy += w->y; }
         cur = w->parent;
     }
     if (out_x) *out_x = ox;
@@ -689,6 +735,7 @@ static bool tree_needs_paint(WAProcess* p, uint32_t hwnd) {
 }
 
 static void tick_timers_and_paint(WAProcess* p) {
+    wa_net_poll(p);
     static bool dumped_tree = false;
     if (!dumped_tree && p->main_hwnd) {
         dumped_tree = true;
@@ -768,6 +815,8 @@ static uint32_t create_window_internal(WAProcess* p, const char* cls_name, const
     win->style = style;
     win->ex_style = ex_style;
     win->ctrl_id = ctrl_id;
+    if (x == (int32_t)0x80000000u) x = 0;
+    if (y == (int32_t)0x80000000u) y = 0;
     win->x = x; win->y = y; win->w = w > 0 ? w : 640; win->h = h > 0 ? h : 480;
     win->visible = (style & 0x10000000u) != 0;
     win->needs_paint = true;
@@ -779,7 +828,7 @@ static uint32_t create_window_internal(WAProcess* p, const char* cls_name, const
     win->wndproc = wc ? wc->wndproc : WA_PROC_GENERIC;
     win->ctrl_kind = wc ? wc->ctrl_kind : WA_CTRL_GENERIC;
     snprintf(win->class_name, sizeof(win->class_name), "%s", cls_name ? cls_name : "");
-    snprintf(win->text, sizeof(win->text), "%s", title ? title : "");
+    snprintf(win->text, sizeof(win->text), "%s", maybe_relabel_wifi_text(title ? title : ""));
     if (!parent && !p->main_hwnd) p->main_hwnd = win->hwnd;
 
     // Send WH_CBT (HCBT_CREATEWND = 3) so MFC's _AfxCbtFilterHook attaches CWnd/CDialog!
@@ -887,6 +936,12 @@ static void destroy_window_recursive(WAProcess* p, uint32_t hwnd) {
     if (!hwnd || !find_win(p, hwnd)) return;
     destroy_send_destroy_pass(p, hwnd);
     destroy_send_ncdestroy_and_free(p, hwnd);
+    // Repaint backdrop and remaining visible windows so closed popups leave zero leftover artifacts
+    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+        if (p->windows[i].used && p->windows[i].visible) {
+            p->windows[i].needs_paint = true;
+        }
+    }
 }
 
 bool wa_user32_call(WAProcess* p, const char* name) {
@@ -1131,11 +1186,12 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     if (!strcmp(name, "ShowWindow")) {
         WAWindow* w = find_win(p, wa_arg(c, 0));
         if (w) {
+            bool was_vis = w->visible;
             w->visible = (wa_arg(c, 1) != 0);
             if (w->visible) {
-                w->needs_paint = true;
-                WAWindow* par = w->parent ? find_win(p, w->parent) : NULL;
-                if (par) par->needs_paint = true;
+                mark_window_and_parent_dirty(p, w, false);
+            } else if (was_vis) {
+                mark_window_and_parent_dirty(p, w, true);
             }
         }
         wa_ret(c, 2, 1u);
@@ -1166,7 +1222,22 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     }
     if (!strcmp(name, "MoveWindow")) {
         WAWindow* w = find_win(p, wa_arg(c, 0));
-        if (w) { w->x = (int32_t)wa_arg(c, 1); w->y = (int32_t)wa_arg(c, 2); w->w = (int32_t)wa_arg(c, 3); w->h = (int32_t)wa_arg(c, 4); }
+        if (w) {
+            int32_t nx = (int32_t)wa_arg(c, 1), ny = (int32_t)wa_arg(c, 2);
+            int32_t nw = (int32_t)wa_arg(c, 3), nh = (int32_t)wa_arg(c, 4);
+            bool moved = (nx != w->x || ny != w->y);
+            bool sized = (nw != w->w || nh != w->h);
+            w->x = nx; w->y = ny; w->w = nw; w->h = nh;
+            if (moved) {
+                uint32_t lp = ((uint32_t)(ny & 0xffff) << 16) | (uint32_t)(nx & 0xffff);
+                wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0003u, 0u, lp); // WM_MOVE
+            }
+            if (sized) {
+                uint32_t lp = ((uint32_t)(nh & 0xffff) << 16) | (uint32_t)(nw & 0xffff);
+                wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0005u, 0u, lp); // WM_SIZE
+            }
+            mark_window_and_parent_dirty(p, w, moved || sized);
+        }
         wa_ret(c, 6, 1u);
         return true;
     }
@@ -1174,10 +1245,28 @@ bool wa_user32_call(WAProcess* p, const char* name) {
         WAWindow* w = find_win(p, wa_arg(c, 0));
         uint32_t flags = wa_arg(c, 6);
         if (w) {
-            if (!(flags & 2u)) { w->x = (int32_t)wa_arg(c, 2); w->y = (int32_t)wa_arg(c, 3); }
-            if (!(flags & 1u)) { w->w = (int32_t)wa_arg(c, 4); w->h = (int32_t)wa_arg(c, 5); }
-            if (flags & 0x40u) w->visible = true;
-            if (flags & 0x80u) w->visible = false;
+            bool moved = false, sized = false, vis_changed = false;
+            if (!(flags & 2u)) {
+                int32_t nx = (int32_t)wa_arg(c, 2), ny = (int32_t)wa_arg(c, 3);
+                if (nx != w->x || ny != w->y) { w->x = nx; w->y = ny; moved = true; }
+            }
+            if (!(flags & 1u)) {
+                int32_t nw = (int32_t)wa_arg(c, 4), nh = (int32_t)wa_arg(c, 5);
+                if (nw != w->w || nh != w->h) { w->w = nw; w->h = nh; sized = true; }
+            }
+            if (flags & 0x40u) { if (!w->visible) vis_changed = true; w->visible = true; }
+            if (flags & 0x80u) { if (w->visible) vis_changed = true; w->visible = false; }
+            if (moved) {
+                uint32_t lp = ((uint32_t)(w->y & 0xffff) << 16) | (uint32_t)(w->x & 0xffff);
+                wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0003u, 0u, lp); // WM_MOVE
+            }
+            if (sized) {
+                uint32_t lp = ((uint32_t)(w->h & 0xffff) << 16) | (uint32_t)(w->w & 0xffff);
+                wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0005u, 0u, lp); // WM_SIZE
+            }
+            if (moved || sized || vis_changed) {
+                mark_window_and_parent_dirty(p, w, true);
+            }
         }
         wa_ret(c, 7, 1u);
         return true;
@@ -1253,7 +1342,22 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     if (!strcmp(name, "IsWindow")) { wa_ret(c, 1, find_win(p, wa_arg(c, 0)) ? 1u : 0u); return true; }
     if (!strcmp(name, "IsWindowVisible")) { WAWindow* w = find_win(p, wa_arg(c, 0)); wa_ret(c, 1, (w && w->visible) ? 1u : 0u); return true; }
     if (!strcmp(name, "IsWindowEnabled")) { WAWindow* w = find_win(p, wa_arg(c, 0)); wa_ret(c, 1, (w && w->enabled) ? 1u : 0u); return true; }
-    if (!strcmp(name, "EnableWindow")) { WAWindow* w = find_win(p, wa_arg(c, 0)); if (w) w->enabled = wa_arg(c, 1) != 0; wa_ret(c, 2, 0u); return true; }
+    if (!strcmp(name, "EnableWindow")) {
+        WAWindow* w = find_win(p, wa_arg(c, 0));
+        uint32_t en = wa_arg(c, 1);
+        uint32_t prev_disabled = 0u;
+        if (w) {
+            prev_disabled = w->enabled ? 0u : 1u;
+            bool changed = (w->enabled != (en != 0));
+            w->enabled = (en != 0);
+            if (changed) {
+                wa_call_wndproc(p, w->wndproc, w->hwnd, 0x000au, en ? 1u : 0u, 0u); // WM_ENABLE
+                mark_window_and_parent_dirty(p, w, false);
+            }
+        }
+        wa_ret(c, 2, prev_disabled);
+        return true;
+    }
     if (!strcmp(name, "IsIconic")) { wa_ret(c, 1, 0u); return true; }
     if (!strcmp(name, "IsChild")) {
         uint32_t par = wa_arg(c, 0), cur = wa_arg(c, 1);
@@ -1279,14 +1383,31 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     if (!strcmp(name, "GetWindowTextA")) {
         WAWindow* w = find_win(p, wa_arg(c, 0));
         uint32_t buf = wa_arg(c, 1), mx = wa_arg(c, 2);
-        if (w && buf && mx > 0) { snprintf((char*)(c->mem + buf), mx, "%s", w->text); wa_ret(c, 3, (uint32_t)strlen((const char*)(c->mem + buf))); return true; }
-        wa_ret(c, 3, 0u);
+        uint32_t len = 0u;
+        if (w && buf && mx > 0) {
+            ((char*)(c->mem + buf))[0] = '\0';
+            len = wa_call_wndproc(p, w->wndproc, w->hwnd, 0x000du, mx, buf); // WM_GETTEXT
+            if (len == 0u && w->text[0] != '\0') {
+                snprintf((char*)(c->mem + buf), mx, "%s", w->text);
+                len = (uint32_t)strlen((const char*)(c->mem + buf));
+            }
+        }
+        wa_ret(c, 3, len);
         return true;
     }
-    if (!strcmp(name, "GetWindowTextLengthA")) { WAWindow* w = find_win(p, wa_arg(c, 0)); wa_ret(c, 1, w ? (uint32_t)strlen(w->text) : 0u); return true; }
+    if (!strcmp(name, "GetWindowTextLengthA")) {
+        WAWindow* w = find_win(p, wa_arg(c, 0));
+        uint32_t len = 0u;
+        if (w) {
+            len = wa_call_wndproc(p, w->wndproc, w->hwnd, 0x000eu, 0u, 0u); // WM_GETTEXTLENGTH
+            if (len == 0u && w->text[0] != '\0') len = (uint32_t)strlen(w->text);
+        }
+        wa_ret(c, 1, len);
+        return true;
+    }
     if (!strcmp(name, "SetWindowTextA")) {
-        WAWindow* w = find_win(p, wa_arg(c, 0)); uint32_t s = wa_arg(c, 1);
-        if (w && s) snprintf(w->text, sizeof(w->text), "%s", (const char*)(c->mem + s));
+        WAWindow* w = find_win(p, wa_arg(c, 0));
+        send_set_window_text(p, w, wa_arg(c, 1));
         wa_ret(c, 2, 1u);
         return true;
     }
@@ -1577,6 +1698,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
         for (int i = WA_MAX_WINDOWS - 1; i >= 0; i--) {
             WAWindow* w = &p->windows[i];
             if (!w->used || !w->visible) continue;
+            if (w->ctrl_kind == WA_CTRL_BUTTON && (w->style & 0x0fu) == 7u) continue;
             int32_t ox = 0, oy = 0;
             wa_ui_get_window_origin(p, w->hwnd, &ox, &oy);
             if (x >= ox && x < ox + w->w && y >= oy && y < oy + w->h) { found = w->hwnd; break; }
@@ -1651,8 +1773,16 @@ bool wa_user32_call(WAProcess* p, const char* name) {
         uint32_t par = wa_arg(c, 0), id = wa_arg(c, 1), dst = wa_arg(c, 2), mx = wa_arg(c, 3);
         uint32_t len = 0u;
         for (int i = 0; i < WA_MAX_WINDOWS; i++) {
-            if (p->windows[i].used && p->windows[i].parent == par && p->windows[i].ctrl_id == id) {
-                if (dst && mx > 0) { snprintf((char*)(c->mem + dst), mx, "%s", p->windows[i].text); len = (uint32_t)strlen((const char*)(c->mem + dst)); }
+            WAWindow* ch = &p->windows[i];
+            if (ch->used && ch->parent == par && ch->ctrl_id == id) {
+                if (dst && mx > 0) {
+                    ((char*)(c->mem + dst))[0] = '\0';
+                    len = wa_call_wndproc(p, ch->wndproc, ch->hwnd, 0x000du, mx, dst);
+                    if (len == 0u && ch->text[0] != '\0') {
+                        snprintf((char*)(c->mem + dst), mx, "%s", ch->text);
+                        len = (uint32_t)strlen((const char*)(c->mem + dst));
+                    }
+                }
                 break;
             }
         }
@@ -1663,7 +1793,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
         uint32_t par = wa_arg(c, 0), id = wa_arg(c, 1), src = wa_arg(c, 2);
         for (int i = 0; i < WA_MAX_WINDOWS; i++) {
             if (p->windows[i].used && p->windows[i].parent == par && p->windows[i].ctrl_id == id) {
-                if (src) snprintf(p->windows[i].text, sizeof(p->windows[i].text), "%s", (const char*)(c->mem + src));
+                send_set_window_text(p, &p->windows[i], src);
                 break;
             }
         }
@@ -1824,8 +1954,12 @@ bool wa_user32_call(WAProcess* p, const char* name) {
             while (mem_rd16(c->mem, off)) off += 2u;
             off += 2u;
         }
-        printf("[WA Dialog] Creating %s dialog (id=%u, %dx%d, controls=%u, title='%s')\n",
-               modal ? "modal" : "modeless", tmpl_arg < 0x10000u ? tmpl_arg : 0u, dcx, dcy, cdit, dlg_title);
+        if (dcx > 0 && dcy > 0 && dcx < 600 && dcy < 440 && dx == 0 && dy == 0) {
+            dx = (int16_t)((640 - dcx) / 2);
+            dy = (int16_t)((480 - dcy) / 2);
+        }
+        printf("[WA Dialog] Creating %s dialog (id=%u, %dx%d @ %d,%d, controls=%u, title='%s')\n",
+               modal ? "modal" : "modeless", tmpl_arg < 0x10000u ? tmpl_arg : 0u, dcx, dcy, dx, dy, cdit, dlg_title);
         fflush(stdout);
 
         uint32_t hdlg = create_window_internal(p, "#32770", dlg_title, style, exstyle, dx, dy, dcx, dcy, parent, 0, init_lp, true, dlgproc);
@@ -1900,6 +2034,7 @@ bool wa_user32_call(WAProcess* p, const char* name) {
         if (modal) {
             // Pump until EndDialog or quit
             while (dw && dw->used && !dw->dialog_ended && !p->quit_posted) {
+                tick_timers_and_paint(p);
                 if (p->msg_count == 0 && p->on_idle) p->on_idle(p);
                 if (p->msg_count > 0) {
                     WAMsg m = p->msgs[p->msg_head];

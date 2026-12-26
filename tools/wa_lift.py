@@ -24,6 +24,14 @@ WA_EXTRA_ENTRIES = {
     0x00619463,
     0x006194C9,
 }
+# Statically linked MSVC CRT _setjmp3 / longjmp (used by libpng error unwinding)
+WA_STATIC_SETJMP_VA = 0x006062CC
+WA_STATIC_LONGJMP_VA = 0x005D6926
+# CPU AI cooperative coroutine entry points (step/resume & yield) hooked by wa_coroutine.c
+WA_HOOK_VAS = {
+    0x00564760,
+    0x00564730,
+}
 
 
 def main() -> None:
@@ -50,6 +58,9 @@ def main() -> None:
         {},
         WA_NUM_TUS,
         prefix="wa",
+        static_setjmp_va=WA_STATIC_SETJMP_VA,
+        static_longjmp_va=WA_STATIC_LONGJMP_VA,
+        hook_vas=WA_HOOK_VAS,
     )
 
     header = [

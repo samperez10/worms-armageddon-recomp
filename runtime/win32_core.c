@@ -492,6 +492,8 @@ void wa_set_resolution(WAProcess* p, uint32_t w, uint32_t h) {
 }
 
 void wa_process_destroy(WAProcess* p) {
+    wa_coroutine_destroy_all(p);
+    wa_net_destroy(p);
     wa_audio_destroy(p);
     wa_leadtools_destroy();
     wa_registry_save(p);

@@ -224,6 +224,20 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
     func_entries.update(eh_unwinds)
     func_entries.update(eh_catches)
 
+    # Compute PE Import Directory + Hint-Name Table VA ranges so ASCII import names
+    # (e.g. tail of "CallWindowProcA\0" = 0x0041636f) are never mistreated as code pointers.
+    imp_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY[1]
+    imp_lo = image_base + imp_dir.VirtualAddress if imp_dir.VirtualAddress else 0
+    imp_hi = imp_lo + imp_dir.Size if imp_dir.VirtualAddress else 0
+
+    def is_ascii_string_tail(sdata: bytes, off: int, val: int) -> bool:
+        if (val >> 24) != 0:
+            return False
+        b0, b1, b2 = val & 0xFF, (val >> 8) & 0xFF, (val >> 16) & 0xFF
+        if not (0x20 <= b0 <= 0x7E and 0x20 <= b1 <= 0x7E and 0x20 <= b2 <= 0x7E):
+            return False
+        return off > 0 and (0x20 <= sdata[off - 1] <= 0x7E)
+
     # Collect speculative .rdata / .data / .data1 pointers into .text (vtables, callbacks),
     # split into Phase 2a (aligned/padded entries like vtable methods) and Phase 2b (unaligned
     # CRT callbacks), both run AFTER Phase 1 so accidental constants (e.g. "RES\0" = 0x00534552)
@@ -233,10 +247,16 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
     for sec in pe.sections:
         sname = sec.Name.rstrip(b"\x00")
         if sname in (b".rdata", b".data", b".data1"):
+            sec_va = image_base + sec.VirtualAddress
             sdata = sec.get_data()[: sec.Misc_VirtualSize]
             for off in range(0, len(sdata) - 3, 4):
+                cur_va = sec_va + off
+                if imp_lo <= cur_va < imp_hi:
+                    continue
                 val = struct.unpack_from("<I", sdata, off)[0]
                 if text_lo <= val < text_hi:
+                    if is_ascii_string_tail(sdata, off, val):
+                        continue
                     toff = val - text_lo
                     prev = tdata[toff - 1] if toff > 0 else 0xCC
                     prev_is_ret_n = toff >= 3 and tdata[toff - 3] == 0xC2 and tdata[toff - 1] == 0x00

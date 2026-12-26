@@ -5,12 +5,14 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.res.AssetManager
 import android.graphics.Color
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -35,6 +37,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -122,6 +126,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private val vpRectBuf = FloatArray(4)
     private var backCallback: OnBackInvokedCallback? = null
     private var exitDialog: AlertDialog? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var weaponPanelOpen = false
+    private var userPannedCamera = false
 
     // Virtual stick / hardware gamepad edge-triggered directional state
     private var stickLeft = false
@@ -131,6 +138,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     // Touch gesture tracking on the battlefield/menu surface
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var touchDownMs = 0L
+    private var touchIsPanning = false
+    private var longPressTriggered = false
+    private var longPressRunnable: Runnable? = null
     private var twoFingerGesture = false
     private var twoFingerDownMs = 0L
     private var twoFingerStartX = 0f
@@ -173,7 +186,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val nowInMatch = (mask and STATE_IN_MATCH) != 0
                 if (nowInMatch != inMatch) {
                     inMatch = nowInMatch
+                    weaponPanelOpen = false
+                    userPannedCamera = false
                     touchHud.inMatch = nowInMatch
+                    touchHud.weaponPanelOpen = false
                     updateMatchControlsVisibility()
                     syncQuickMenuState()
                 }
@@ -248,14 +264,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     if (sessionId != 0L) nativeSendKey(sessionId, vk, down)
                 }
                 override fun onToggleWeaponPanel() {
-                    if (sessionId == 0L) return
-                    val packed = nativeGetFramebufferSize(sessionId)
-                    val cx = ((packed ushr 16) and 0xFFFF) / 2
-                    val cy = (packed and 0xFFFF) / 2
-                    nativeSendMouseButton(sessionId, BTN_RIGHT, true, cx, cy)
-                    uiHandler.postDelayed({
-                        if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_RIGHT, false, cx, cy)
-                    }, 45L)
+                    toggleWeaponPanelInternal()
+                }
+                override fun onCloseWeaponPanel() {
+                    if (weaponPanelOpen) toggleWeaponPanelInternal()
                 }
             }
         ).apply {
@@ -264,8 +276,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         // 3. Bottom-Left: Open-source RadialGamePad 2.0.0 virtual analog stick themed for Worms Armageddon
         val stickTheme = RadialGamePadTheme(
-            normalColor = Color.argb(175, 28, 36, 48),
-            pressedColor = Color.argb(235, 255, 214, 0),
+            normalColor = Color.argb(200, 56, 68, 86),
+            pressedColor = Color.argb(242, 255, 214, 0),
             textColor = Color.WHITE
         )
         val leftStickCfg = RadialGamePadConfig(
@@ -275,8 +287,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             theme = stickTheme
         )
         leftStickPad = RadialGamePad(leftStickCfg, 16f, this).apply {
-            alpha = 0.86f
+            alpha = 0.94f
             visibility = View.GONE
+            addOnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
+                if (right > left && bottom > top) {
+                    touchHud.updateJoystickRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
+                }
+            }
         }
         uiScope.launch {
             leftStickPad.events().collect { ev ->
@@ -313,6 +330,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 }
                 override fun onPauseMatch() {
                     tapKey(TouchHudView.VK_ESCAPE)
+                }
+                override fun onFocusWorm() {
+                    refocusActiveWorm()
                 }
                 override fun onSwitchWorm() {
                     tapKey(TouchHudView.VK_TAB)
@@ -371,6 +391,67 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (!show) releaseAllStickKeys()
     }
 
+    private fun toggleWeaponPanelInternal() {
+        if (sessionId == 0L) return
+        weaponPanelOpen = !weaponPanelOpen
+        touchHud.weaponPanelOpen = weaponPanelOpen
+        val packed = nativeGetFramebufferSize(sessionId)
+        val cx = ((packed ushr 16) and 0xFFFF) / 2
+        val cy = (packed and 0xFFFF) / 2
+        nativeSendMouseButton(sessionId, BTN_RIGHT, true, cx, cy)
+        uiHandler.postDelayed({
+            if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_RIGHT, false, cx, cy)
+        }, 45L)
+    }
+
+    private fun refocusActiveWorm() {
+        if (sessionId == 0L || !inMatch) return
+        userPannedCamera = false
+        recenterCameraCursor()
+        tapKey(TouchHudView.VK_HOME)
+    }
+
+    private fun getLocalWifiIp(): String? {
+        return runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            var fallback: String? = null
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (nif.name.startsWith("wlan") || nif.name.startsWith("eth") || nif.name.startsWith("ap")) {
+                            return ip
+                        }
+                        if (fallback == null) fallback = ip
+                    }
+                }
+            }
+            fallback
+        }.getOrNull()
+    }
+
+    private fun acquireMulticastLock() {
+        runCatching {
+            if (multicastLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wm?.createMulticastLock("wa_wifi_lan")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld == false) multicastLock?.acquire()
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        runCatching {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        }
+    }
+
     private fun syncQuickMenuState() {
         quickMenu.updateState(
             WaQuickMenuOverlay.State(
@@ -380,26 +461,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 aspectFill = aspectFill,
                 muted = muted,
                 touchControls = hudEnabled,
-                fuseSeconds = currentFuse
+                fuseSeconds = currentFuse,
+                wifiIp = getLocalWifiIp()
             )
         )
     }
 
     /**
      * Converts smooth [-1..1] stick axes into crisp Worms Armageddon arrow keys:
-     * - 0.24 deadzone prevents drift
-     * - Clean single-axis walk OR crosshair aim on moderate tilt
-     * - True diagonal (both horizontal + vertical) when both axes exceed 0.48 (Jetpack / Ninja Rope)
+     * - 0.22 deadzone prevents drift
+     * - Widened vertical Aim cone (|y| >= 0.22 && |y| > |x| * 0.72) so aiming crosshair up/down
+     *   never accidentally turns or walks the worm!
+     * - True diagonal (both horizontal + vertical) when both axes exceed 0.56 (Jetpack / Ninja Rope)
+     * - Automatically snaps camera back to the active worm (VK_HOME) if the player panned away
      */
     private fun applyDirectionalAxes(x: Float, y: Float) {
         if (!inMatch || sessionId == 0L) {
             releaseAllStickKeys()
             return
         }
-        val dz = 0.24f
-        val diagThreshold = 0.48f
+        val dz = 0.22f
+        val diagThreshold = 0.56f
         val ax = abs(x)
         val ay = abs(y)
+
+        if ((ax >= dz || ay >= dz) && userPannedCamera) {
+            refocusActiveWorm()
+        }
 
         val wantL: Boolean
         val wantR: Boolean
@@ -411,12 +499,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         } else if (ax >= diagThreshold && ay >= diagThreshold) {
             wantL = x < 0f; wantR = x > 0f
             wantU = y < 0f; wantD = y > 0f
-        } else if (ax >= ay) {
+        } else if (ay >= dz && ay > ax * 0.72f) {
+            // Dedicated vertical Aim cone: adjust crosshair elevation cleanly without walking!
+            wantL = false; wantR = false
+            wantU = y < 0f; wantD = y > 0f
+        } else {
             wantL = x <= -dz; wantR = x >= dz
             wantU = false; wantD = false
-        } else {
-            wantL = false; wantR = false
-            wantU = y <= -dz; wantD = y >= dz
         }
 
         if (wantL != stickLeft) { stickLeft = wantL; nativeSendKey(sessionId, TouchHudView.VK_LEFT, wantL) }
@@ -451,25 +540,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         return gx to gy
     }
 
+    private fun cancelLongPress() {
+        longPressRunnable?.let { uiHandler.removeCallbacks(it) }
+        longPressRunnable = null
+    }
+
     private fun sendRelativeCameraPan(dx: Float, dy: Float) {
         val packed = nativeGetFramebufferSize(sessionId)
         val fw = ((packed ushr 16) and 0xFFFF).coerceAtLeast(640)
         val fh = (packed and 0xFFFF).coerceAtLeast(480)
-        val deadzone = 18f * resources.displayMetrics.density
+        val deadzone = 14f * resources.displayMetrics.density
+        // Inverted drag (natural map panning: drag left -> look right, drag right -> look left)
         val gx = when {
-            dx > deadzone -> fw - 4
-            dx < -deadzone -> 4
+            dx < -deadzone -> fw - 2
+            dx > deadzone -> 2
             else -> fw / 2
         }
         val gy = when {
-            dy > deadzone -> fh - 4
-            dy < -deadzone -> 4
+            dy < -deadzone -> fh - 2
+            dy > deadzone -> 2
             else -> fh / 2
         }
+        userPannedCamera = true
         nativeSendMouseMove(sessionId, gx, gy)
     }
 
     private fun recenterCameraCursor() {
+        if (sessionId == 0L) return
         val packed = nativeGetFramebufferSize(sessionId)
         val fw = ((packed ushr 16) and 0xFFFF).coerceAtLeast(640)
         val fh = (packed and 0xFFFF).coerceAtLeast(480)
@@ -480,16 +577,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (!nativeLoaded || !gameStarted || sessionId == 0L) return false
         quickMenu.notifyUserActivity()
         val action = event.actionMasked
+        val density = resources.displayMetrics.density
 
         // Two-finger gestures: quick 2-finger tap = right-click (weapon panel / context);
-        // 2-finger drag = smooth relative edge camera pan (re-centers on release)!
+        // 2-finger drag = smooth camera pan (always re-centers on release)!
         if (event.pointerCount >= 2) {
+            cancelLongPress()
             if (!twoFingerGesture) {
                 twoFingerGesture = true
                 if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
-                    val (gx, gy) = mapPoint(event.getX(0), event.getY(0))
-                    nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                    if (!inMatch && !longPressTriggered) {
+                        val (gx, gy) = mapPoint(event.getX(0), event.getY(0))
+                        nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                    }
                     activePointerId = MotionEvent.INVALID_POINTER_ID
+                    touchIsPanning = false
                 }
                 twoFingerDownMs = SystemClock.uptimeMillis()
                 twoFingerStartX = (event.getX(0) + event.getX(1)) * 0.5f
@@ -508,12 +610,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val my = (event.getY(0) + event.getY(1)) * 0.5f
                 val dt = SystemClock.uptimeMillis() - twoFingerDownMs
                 val dist = hypot(mx - twoFingerStartX, my - twoFingerStartY)
-                if (dt < 260L && dist < 36f * resources.displayMetrics.density) {
-                    val (gx, gy) = mapPoint(mx, my)
-                    nativeSendMouseButton(sessionId, BTN_RIGHT, true, gx, gy)
-                    uiHandler.postDelayed({
-                        if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_RIGHT, false, gx, gy)
-                    }, 45L)
+                if (dt < 260L && dist < 36f * density) {
+                    if (inMatch) {
+                        toggleWeaponPanelInternal()
+                    } else {
+                        val (gx, gy) = mapPoint(mx, my)
+                        nativeSendMouseButton(sessionId, BTN_RIGHT, true, gx, gy)
+                        uiHandler.postDelayed({
+                            if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_RIGHT, false, gx, gy)
+                        }, 45L)
+                    }
                 } else if (inMatch) {
                     recenterCameraCursor()
                 }
@@ -529,32 +635,109 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             return true
         }
 
+        // ---- LIVE MATCH TOUCH: drift-free 1-finger camera pan + tap target/weapon + double-tap VK_HOME ----
+        if (inMatch) {
+            when (action) {
+                MotionEvent.ACTION_DOWN -> {
+                    activePointerId = event.getPointerId(0)
+                    touchDownX = event.x
+                    touchDownY = event.y
+                    touchDownMs = SystemClock.uptimeMillis()
+                    touchIsPanning = false
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val idx = event.findPointerIndex(activePointerId)
+                    if (idx >= 0) {
+                        val cx = event.getX(idx)
+                        val cy = event.getY(idx)
+                        val dx = cx - touchDownX
+                        val dy = cy - touchDownY
+                        if (!weaponPanelOpen && (touchIsPanning || hypot(dx, dy) > 14f * density)) {
+                            touchIsPanning = true
+                            sendRelativeCameraPan(dx, dy)
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val idx = event.findPointerIndex(activePointerId)
+                    if (idx >= 0 && action == MotionEvent.ACTION_UP) {
+                        val sx = event.getX(idx)
+                        val sy = event.getY(idx)
+                        if (touchIsPanning) {
+                            // Immediately stop edge-scroll drift on lift!
+                            recenterCameraCursor()
+                        } else {
+                            val now = SystemClock.uptimeMillis()
+                            val dblDist = hypot(sx - lastTapX, sy - lastTapY)
+                            val isDoubleTap = !weaponPanelOpen && (now - lastTapMs) < 300L && dblDist < 36f * density
+                            lastTapMs = now
+                            lastTapX = sx
+                            lastTapY = sy
+
+                            if (isDoubleTap) {
+                                // Double-tap empty battlefield -> snap camera right back to active worm!
+                                surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                refocusActiveWorm()
+                            } else {
+                                val (gx, gy) = mapPoint(sx, sy)
+                                nativeSendMouseMove(sessionId, gx, gy)
+                                nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
+                                val wasWeaponOpen = weaponPanelOpen
+                                uiHandler.postDelayed({
+                                    if (sessionId != 0L) {
+                                        nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                                        // Re-center cursor after tap so edge taps NEVER cause camera drift!
+                                        uiHandler.postDelayed({ recenterCameraCursor() }, 45L)
+                                    }
+                                    if (wasWeaponOpen) {
+                                        weaponPanelOpen = false
+                                        touchHud.weaponPanelOpen = false
+                                    }
+                                }, 45L)
+                            }
+                        }
+                    } else if (touchIsPanning) {
+                        recenterCameraCursor()
+                    }
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    touchIsPanning = false
+                    return true
+                }
+            }
+            return false
+        }
+
+        // ---- FRONTEND MENU TOUCH: Single-tap Left-Click, Double-tap DblClk, Long-Press (380ms) Right-Click ----
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 val pid = event.getPointerId(0)
                 activePointerId = pid
                 val sx = event.x
                 val sy = event.y
+                touchDownX = sx
+                touchDownY = sy
+                touchDownMs = SystemClock.uptimeMillis()
+                longPressTriggered = false
+                cancelLongPress()
+
                 val (gx, gy) = mapPoint(sx, sy)
 
-                // Instant Diner Dash-style auto-IME: tapping any Win32 EDIT field opens the
-                // keyboard immediately (including re-tapping an already-focused field!), and
-                // tapping outside dismisses it automatically.
-                if (!inMatch) {
-                    val onEdit = nativeIsPointInEditField(sessionId, gx, gy)
-                    if (onEdit) {
-                        imeActive = true
-                        showSoftKeyboard()
-                    } else if (imeActive) {
-                        imeActive = false
-                        hideSoftKeyboard()
-                    }
+                // Instant Diner Dash-style auto-IME on Win32 EDIT fields
+                val onEdit = nativeIsPointInEditField(sessionId, gx, gy)
+                if (onEdit) {
+                    imeActive = true
+                    showSoftKeyboard()
+                } else if (imeActive) {
+                    imeActive = false
+                    hideSoftKeyboard()
                 }
 
                 nativeSendMouseMove(sessionId, gx, gy)
                 val now = SystemClock.uptimeMillis()
                 val dblDist = hypot(sx - lastTapX, sy - lastTapY)
-                val isDoubleTap = !inMatch && (now - lastTapMs) < 300L && dblDist < 32f * resources.displayMetrics.density
+                val isDoubleTap = (now - lastTapMs) < 300L && dblDist < 32f * density
                 lastTapMs = now
                 lastTapX = sx
                 lastTapY = sy
@@ -562,24 +745,50 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     nativeSendMouseDblClk(sessionId, BTN_LEFT, gx, gy)
                 } else {
                     nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
+                    if (!onEdit) {
+                        val lpRunnable = Runnable {
+                            if (activePointerId == pid && !inMatch && sessionId != 0L) {
+                                longPressTriggered = true
+                                surfaceView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                // Cancel pending left hold cleanly off-button, then send Right-Click!
+                                nativeSendMouseButton(sessionId, BTN_LEFT, false, 0, 0)
+                                nativeSendMouseMove(sessionId, gx, gy)
+                                nativeSendMouseButton(sessionId, BTN_RIGHT, true, gx, gy)
+                                uiHandler.postDelayed({
+                                    if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_RIGHT, false, gx, gy)
+                                }, 45L)
+                            }
+                        }
+                        longPressRunnable = lpRunnable
+                        uiHandler.postDelayed(lpRunnable, 380L)
+                    }
                 }
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 val idx = event.findPointerIndex(activePointerId)
                 if (idx >= 0) {
-                    val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
-                    nativeSendMouseMove(sessionId, gx, gy)
+                    val cx = event.getX(idx)
+                    val cy = event.getY(idx)
+                    if (hypot(cx - touchDownX, cy - touchDownY) > 12f * density) {
+                        cancelLongPress()
+                    }
+                    if (!longPressTriggered) {
+                        val (gx, gy) = mapPoint(cx, cy)
+                        nativeSendMouseMove(sessionId, gx, gy)
+                    }
                 }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                cancelLongPress()
                 val idx = event.findPointerIndex(activePointerId)
-                if (idx >= 0) {
+                if (idx >= 0 && !longPressTriggered) {
                     val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
                     nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
+                longPressTriggered = false
                 return true
             }
         }
@@ -795,6 +1004,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         applyImmersiveFullscreen()
+        acquireMulticastLock()
+        syncQuickMenuState()
         if (nativeLoaded && gameStarted && sessionId != 0L) {
             nativeSetPaused(sessionId, false)
             startPolling()
@@ -804,6 +1015,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         super.onPause()
         stopPolling()
+        cancelLongPress()
+        releaseMulticastLock()
         touchHud.releaseAllHeldKeys()
         releaseAllStickKeys()
         if (imeActive) {
@@ -817,6 +1030,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         stopPolling()
+        cancelLongPress()
+        releaseMulticastLock()
         uiScope.cancel()
         exitDialog?.dismiss()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallback != null) {

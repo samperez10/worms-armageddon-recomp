@@ -1,0 +1,275 @@
+#include "wa_runtime.h"
+#include <pthread.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Deterministic lock-step cooperative coroutine engine for Worms Armageddon's CPU AI
+// scheduler (sub_564760 = step/resume, sub_564730 = yield).
+//
+// Strictly ONE thread accesses WAProcess / CpuContext at any instant:
+//   - Main thread saves its CpuContext, loads the AI slot's CpuContext into p->cpu,
+//     signals the AI worker thread, and blocks on condvar until the AI yields or completes.
+//   - AI worker runs this->vtable[7]() directly with ctx == &p->cpu (so all (WAProcess*)ctx
+//     Win32/runtime calls work seamlessly!) on a dedicated 1 MB guest stack in the upper arena.
+//   - Works identically on Linux x86_64 and Android ARM64 (no ucontext.h or assembly needed).
+
+#define WA_MAX_COROS         16
+#define WA_CORO_STACK_BASE   0x21000000u
+#define WA_CORO_STACK_STRIDE 0x00100000u
+
+enum {
+    CORO_TURN_MAIN   = 0,
+    CORO_TURN_WORKER = 1,
+};
+
+typedef struct {
+    bool used;
+    bool finished;
+    bool abort_req;
+    bool exited;
+    uint32_t obj_va;
+    WAProcess* proc;
+    CpuContext coro_cpu;
+    jmp_buf abort_jb;
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int turn;
+} WACoroSlot;
+
+typedef struct {
+    WACoroSlot slots[WA_MAX_COROS];
+    WACoroSlot* running_slot;
+} WACoroState;
+
+static WACoroState* ensure_coro_state(WAProcess* p) {
+    if (!p->coro_state) {
+        p->coro_state = calloc(1, sizeof(WACoroState));
+    }
+    return (WACoroState*)p->coro_state;
+}
+
+static void abort_and_join_slot(WACoroSlot* sl) {
+    if (!sl || !sl->used) return;
+    pthread_mutex_lock(&sl->mu);
+    sl->abort_req = true;
+    sl->turn = CORO_TURN_WORKER;
+    pthread_cond_signal(&sl->cv);
+    pthread_mutex_unlock(&sl->mu);
+    pthread_join(sl->thread, NULL);
+    pthread_cond_destroy(&sl->cv);
+    pthread_mutex_destroy(&sl->mu);
+    memset(sl, 0, sizeof(*sl));
+}
+
+void wa_coroutine_destroy_all(WAProcess* p) {
+    WACoroState* st = (WACoroState*)p->coro_state;
+    if (!st) return;
+    for (int i = 0; i < WA_MAX_COROS; i++) {
+        if (st->slots[i].used) {
+            abort_and_join_slot(&st->slots[i]);
+        }
+    }
+    free(st);
+    p->coro_state = NULL;
+}
+
+static void* coro_worker_fn(void* arg) {
+    WACoroSlot* sl = (WACoroSlot*)arg;
+    WAProcess* p = sl->proc;
+
+    pthread_mutex_lock(&sl->mu);
+    while (sl->turn != CORO_TURN_WORKER && !sl->abort_req) {
+        pthread_cond_wait(&sl->cv, &sl->mu);
+    }
+    bool aborted = sl->abort_req;
+    pthread_mutex_unlock(&sl->mu);
+    if (aborted) return NULL;
+
+    if (setjmp(sl->abort_jb) == 0) {
+        uint32_t this_va = sl->obj_va;
+        uint32_t vtbl = mem_rd32(p->cpu.mem, this_va);
+        uint32_t run_fn = vtbl ? mem_rd32(p->cpu.mem, vtbl + 0x1cu) : 0u;
+        mem_wr32(p->cpu.mem, this_va + 0x34u, 1u);
+        mem_wr32(p->cpu.mem, this_va + 0xb8u, 1u);
+        if (run_fn) {
+            p->cpu.ecx = this_va;
+            push32(&p->cpu, 0xdeadf020u);
+            recomp_dispatch(&p->cpu, run_fn);
+        }
+        mem_wr32(p->cpu.mem, this_va + 0xb8u, 0u);
+        mem_wr32(p->cpu.mem, this_va + 0x34u, 2u);
+    } else {
+        if (!sl->abort_req) {
+            sl->exited = true;
+        }
+    }
+
+    pthread_mutex_lock(&sl->mu);
+    sl->finished = true;
+    sl->coro_cpu = p->cpu;
+    sl->turn = CORO_TURN_MAIN;
+    pthread_cond_signal(&sl->cv);
+    pthread_mutex_unlock(&sl->mu);
+    return NULL;
+}
+
+static void wa_coroutine_step(WAProcess* p, uint32_t this_va) {
+    WACoroState* st = ensure_coro_state(p);
+    uint32_t state = mem_rd32(p->cpu.mem, this_va + 0x34u);
+
+    if (state == 2u) {
+        wa_ret(&p->cpu, 1, 0u);
+        return;
+    }
+    if (state > 2u) {
+        mem_wr32(p->cpu.mem, this_va + 0x34u, 2u);
+        wa_ret(&p->cpu, 1, 1u);
+        return;
+    }
+
+    WACoroSlot* sl = NULL;
+    if (state == 0u) {
+        // Reclaim any abandoned slot that previously lived at this_va
+        for (int i = 0; i < WA_MAX_COROS; i++) {
+            if (st->slots[i].used && st->slots[i].obj_va == this_va) {
+                abort_and_join_slot(&st->slots[i]);
+            }
+        }
+        int idx = -1;
+        for (int i = 0; i < WA_MAX_COROS; i++) {
+            if (!st->slots[i].used) { idx = i; break; }
+        }
+        if (idx < 0) {
+            mem_wr32(p->cpu.mem, this_va + 0x34u, 2u);
+            wa_ret(&p->cpu, 1, 0u);
+            return;
+        }
+        sl = &st->slots[idx];
+        memset(sl, 0, sizeof(*sl));
+        sl->used = true;
+        sl->obj_va = this_va;
+        sl->proc = p;
+        sl->turn = CORO_TURN_MAIN;
+        pthread_mutex_init(&sl->mu, NULL);
+        pthread_cond_init(&sl->cv, NULL);
+
+        uint32_t stack_lo = WA_CORO_STACK_BASE + (uint32_t)idx * WA_CORO_STACK_STRIDE;
+        uint32_t stack_hi = stack_lo + WA_CORO_STACK_STRIDE - 64u;
+        mem_wr32(p->cpu.mem, this_va + 0xbcu, stack_hi);
+        mem_wr32(p->cpu.mem, this_va + 0xc0u, stack_lo + 4096u);
+
+        sl->coro_cpu = p->cpu;
+        sl->coro_cpu.esp = stack_hi;
+        sl->coro_cpu.ebp = stack_hi;
+        sl->coro_cpu.jumps = NULL;
+        sl->coro_cpu.fs0 = UINT32_MAX;
+
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
+        int rc = pthread_create(&sl->thread, &attr, coro_worker_fn, sl);
+        pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            pthread_cond_destroy(&sl->cv);
+            pthread_mutex_destroy(&sl->mu);
+            memset(sl, 0, sizeof(*sl));
+            mem_wr32(p->cpu.mem, this_va + 0x34u, 2u);
+            wa_ret(&p->cpu, 1, 0u);
+            return;
+        }
+    } else {
+        for (int i = 0; i < WA_MAX_COROS; i++) {
+            if (st->slots[i].used && st->slots[i].obj_va == this_va) {
+                sl = &st->slots[i];
+                break;
+            }
+        }
+        if (!sl) {
+            mem_wr32(p->cpu.mem, this_va + 0x34u, 2u);
+            wa_ret(&p->cpu, 1, 0u);
+            return;
+        }
+    }
+
+    CpuContext saved_caller = p->cpu;
+    jmp_buf* saved_exit = p->exit_jump;
+    WACoroSlot* prev_running = st->running_slot;
+
+    st->running_slot = sl;
+    p->cpu = sl->coro_cpu;
+    p->exit_jump = &sl->abort_jb;
+    mem_wr32(p->cpu.mem, this_va + 0xb8u, 1u);
+
+    pthread_mutex_lock(&sl->mu);
+    sl->turn = CORO_TURN_WORKER;
+    pthread_cond_signal(&sl->cv);
+    while (sl->turn != CORO_TURN_MAIN) {
+        pthread_cond_wait(&sl->cv, &sl->mu);
+    }
+    pthread_mutex_unlock(&sl->mu);
+
+    st->running_slot = prev_running;
+    p->exit_jump = saved_exit;
+    bool did_exit = sl->exited;
+    bool is_done = sl->finished;
+    p->cpu = saved_caller;
+    mem_wr32(p->cpu.mem, this_va + 0xb8u, 0u);
+
+    if (is_done) {
+        pthread_join(sl->thread, NULL);
+        pthread_cond_destroy(&sl->cv);
+        pthread_mutex_destroy(&sl->mu);
+        memset(sl, 0, sizeof(*sl));
+    }
+    if (did_exit && p->exit_jump) {
+        longjmp(*p->exit_jump, 1);
+    }
+    wa_ret(&p->cpu, 1, 1u);
+}
+
+static void wa_coroutine_yield(WAProcess* p, uint32_t this_va) {
+    WACoroState* st = (WACoroState*)p->coro_state;
+    WACoroSlot* sl = st ? st->running_slot : NULL;
+    if (!sl && st) {
+        for (int i = 0; i < WA_MAX_COROS; i++) {
+            if (st->slots[i].used && st->slots[i].obj_va == this_va) {
+                sl = &st->slots[i];
+                break;
+            }
+        }
+    }
+    wa_ret(&p->cpu, 1, 0u);
+    if (!sl) return;
+
+    sl->coro_cpu = p->cpu;
+
+    pthread_mutex_lock(&sl->mu);
+    sl->turn = CORO_TURN_MAIN;
+    pthread_cond_signal(&sl->cv);
+    while (sl->turn != CORO_TURN_WORKER && !sl->abort_req) {
+        pthread_cond_wait(&sl->cv, &sl->mu);
+    }
+    bool aborted = sl->abort_req;
+    pthread_mutex_unlock(&sl->mu);
+
+    if (aborted) {
+        longjmp(sl->abort_jb, 1);
+    }
+}
+
+bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) {
+    (void)orig;
+    WAProcess* p = (WAProcess*)ctx;
+    if (va == 0x00564760u) {
+        wa_coroutine_step(p, wa_arg(ctx, 0));
+        return true;
+    }
+    if (va == 0x00564730u) {
+        wa_coroutine_yield(p, wa_arg(ctx, 0));
+        return true;
+    }
+    return false;
+}

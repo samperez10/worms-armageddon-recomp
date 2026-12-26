@@ -1,6 +1,8 @@
 package com.wormsarmageddon.recomp
 
 import android.animation.ObjectAnimator
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -43,6 +45,7 @@ class WaQuickMenuOverlay(
         fun onToggleMuted(muted: Boolean)
         fun onToggleTouchControls(enabled: Boolean)
         fun onPauseMatch()
+        fun onFocusWorm()
         fun onSwitchWorm()
         fun onSelectFuse(seconds: Int)
         fun onRequestExit()
@@ -56,7 +59,8 @@ class WaQuickMenuOverlay(
         val aspectFill: Boolean = false,
         val muted: Boolean = false,
         val touchControls: Boolean = true,
-        val fuseSeconds: Int = 3
+        val fuseSeconds: Int = 3,
+        val wifiIp: String? = null
     )
 
     private object Tokens {
@@ -97,6 +101,9 @@ class WaQuickMenuOverlay(
     private val rowDisplayMode: ToggleRow
     private val rowMuteAudio: ToggleRow
     private val rowTouchControls: ToggleRow
+    private val wifiIpRow: LinearLayout
+    private val wifiIpValue: TextView
+    private val wifiCopyBadge: TextView
     private val matchSection: LinearLayout
 
     private val idleFadeRunnable = Runnable {
@@ -279,12 +286,75 @@ class WaQuickMenuOverlay(
             renderState()
         }.also { list.addView(it.view, rowLp()) }
 
+        // Tap-to-copy local Wi-Fi IPv4 badge for Wi-Fi / LAN multiplayer hosting
+        wifiIpValue = TextView(context).apply {
+            setTextColor(Tokens.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            fontFeatureSettings = "tnum"
+        }
+        wifiCopyBadge = TextView(context).apply {
+            text = "COPY"
+            setTextColor(Tokens.TEXT_ON_ACCENT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minWidth = dp(44)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(8).toFloat()
+                setColor(Tokens.ACCENT_YELLOW)
+            }
+        }
+        val wifiCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(context).apply {
+                text = "Wi-Fi LAN IP"
+                setTextColor(Tokens.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            addView(wifiIpValue)
+        }
+        wifiIpRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(44)
+            setPadding(dp(12), dp(7), dp(10), dp(7))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Tokens.SURFACE_ROW)
+                setStroke(dp(1), Tokens.BORDER_SUBTLE)
+            }
+            addView(wifiCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(wifiCopyBadge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            attachPressScale(this)
+            setOnClickListener {
+                val ip = state.wifiIp ?: return@setOnClickListener
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Worms Wi-Fi IP", ip))
+                wifiCopyBadge.text = "COPIED"
+                uiHandler.postDelayed({ wifiCopyBadge.text = "COPY" }, 1500L)
+            }
+        }
+        list.addView(wifiIpRow, rowLp())
+
         // Section 2: Match controls (ONLY shown during live match!)
         matchSection = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
         matchSection.addView(makeSectionLabel("Match controls", topPadDp = 10))
+        matchSection.addView(ActionRow("Focus my worm") {
+            close()
+            callbacks.onFocusWorm()
+        }.view, rowLp())
         matchSection.addView(ActionRow("Pause match") {
             close()
             callbacks.onPauseMatch()
@@ -494,6 +564,15 @@ class WaQuickMenuOverlay(
         rowDisplayMode.setChecked(state.aspectFill)
         rowMuteAudio.setChecked(state.muted)
         rowTouchControls.setChecked(state.touchControls)
+
+        val ip = state.wifiIp
+        if (!ip.isNullOrBlank()) {
+            wifiIpRow.visibility = View.VISIBLE
+            wifiIpValue.text = ip
+            wifiIpRow.contentDescription = "Copy Wi-Fi LAN IP $ip"
+        } else {
+            wifiIpRow.visibility = View.GONE
+        }
 
         matchSection.visibility = if (state.inMatch) View.VISIBLE else View.GONE
         for ((tv, sec) in fuseButtons) {

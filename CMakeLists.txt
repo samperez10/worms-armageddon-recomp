@@ -28,7 +28,8 @@ set(WA_RUNTIME_SOURCES
     runtime/wa_opengl.c
     runtime/wa_audio.c
     runtime/wa_leadtools.c
-    runtime/wa_net_stub.c
+    runtime/wa_coroutine.c
+    runtime/wa_net.c
 )
 
 if(ANDROID_ABI)
@@ -58,6 +59,7 @@ else()
     target_link_libraries(wa_host PRIVATE wa_lifted m pthread)
 
     enable_testing()
+    add_test(NAME wa_net_loopback COMMAND wa_host --net-loopback WORKING_DIRECTORY "${WA_GENERATED_DIR}")
     if(WA_ASSETS)
         add_test(NAME wa_boot COMMAND wa_host --boot "${WA_ASSETS}" WORKING_DIRECTORY "${WA_GENERATED_DIR}")
         add_test(NAME wa_playtest COMMAND wa_host --playtest "${WA_ASSETS}" WORKING_DIRECTORY "${WA_GENERATED_DIR}")

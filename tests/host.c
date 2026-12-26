@@ -13,9 +13,27 @@ static bool g_playtest = false;
 static bool g_verify_saves = false;
 static bool g_test_quit = false;
 static bool g_modes_smoke = false;
+static bool g_net_loopback = false;
 static const char* g_out_dir = NULL;
 static uint32_t* g_last_frame = NULL;
 static uint32_t g_last_w = 0, g_last_h = 0;
+
+static uint32_t count_bright_pixels(int x0, int y0, int x1, int y1) {
+    if (!g_last_frame || g_last_w == 0 || g_last_h == 0) return 0;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)g_last_w) x1 = (int)g_last_w;
+    if (y1 > (int)g_last_h) y1 = (int)g_last_h;
+    uint32_t cnt = 0;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            uint32_t px = g_last_frame[(uint32_t)y * g_last_w + (uint32_t)x];
+            uint32_t r = (px >> 16) & 0xffu, g = (px >> 8) & 0xffu, b = px & 0xffu;
+            if (r + g + b >= 120u) cnt++;
+        }
+    }
+    return cnt;
+}
 
 static void write_ppm(const char* path, const uint32_t* argb, uint32_t w, uint32_t h) {
     FILE* f = fopen(path, "wb");
@@ -144,6 +162,13 @@ static void on_idle(WAProcess* p) {
                 save_shot("04_match_settled.ppm");
                 // Walk right!
                 wa_inject_key(p, 0x27u, true);
+            } else if (dt == 45) {
+                wa_inject_key(p, 0x27u, false);
+                // Test VK_HOME active-worm camera refocus
+                wa_inject_key(p, 0x24u, true);
+            } else if (dt == 47) {
+                wa_inject_key(p, 0x24u, false);
+                wa_inject_key(p, 0x27u, true);
             } else if (dt == 60) {
                 wa_inject_key(p, 0x27u, false);
                 // Open weapon panel (Right-click!)
@@ -163,8 +188,12 @@ static void on_idle(WAProcess* p) {
                 wa_inject_key(p, 0x20u, false);
             } else if (dt == 145) {
                 save_shot("06_after_bazooka.ppm");
+                printf("[WA Playtest] Player shot fired; running through full CPU AI turn...\n");
+                fflush(stdout);
+            } else if (dt == 520) {
+                save_shot("07_after_ai_turn.ppm");
                 double rms = g_audio_total_samples ? sqrt(g_audio_sum_sq / (double)g_audio_total_samples) : 0.0;
-                printf("[WA Playtest] COMPLETE (ticks=%u, presents=%llu, audio_nonzero=%llu/%llu, rms=%.4f)\n",
+                printf("[WA Playtest] COMPLETE incl. CPU AI turn (ticks=%u, presents=%llu, audio_nonzero=%llu/%llu, rms=%.4f)\n",
                        g_idle_ticks, (unsigned long long)p->present_count,
                        (unsigned long long)g_audio_nonzero_samples, (unsigned long long)g_audio_total_samples, rms);
                 if (g_audio_nonzero_samples < 50000 || rms < 0.005) {
@@ -219,24 +248,70 @@ static void on_idle(WAProcess* p) {
             wa_inject_mouse_button(p, 0, false, 443, 186);
         } else if (g_idle_ticks == 160) {
             if (has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Multiplay did not open\n"); exit(23); }
-            wa_inject_key(p, 0x1bu, true);
+            save_shot("multiplay_lobby.ppm");
+            uint32_t start_px = count_bright_pixels(360, 352, 624, 391);
+            uint32_t exit_px = count_bright_pixels(486, 419, 624, 447);
+            uint32_t combo_px = count_bright_pixels(28, 265, 288, 279);
+            printf("[WA ModesSmoke] Multiplay rendered text pixels: StartGame=%u Exit=%u SchemeCombo=%u\n",
+                   start_px, exit_px, combo_px);
+            fflush(stdout);
+            if (start_px < 100 || exit_px < 40 || combo_px < 20) {
+                fprintf(stderr, "[WA ModesSmoke] FAIL: Multiplay buttons/ComboBox appear black! (start=%u exit=%u combo=%u)\n",
+                        start_px, exit_px, combo_px);
+                exit(27);
+            }
+            // Click Scheme ComboBox to exercise sub_416260 (verifies 0x00416372 ASCII-seed crash is gone!)
+            wa_inject_mouse_move(p, 158, 271);
+            wa_inject_mouse_button(p, 0, true, 158, 271);
         } else if (g_idle_ticks == 162) {
+            wa_inject_mouse_button(p, 0, false, 158, 271);
+        } else if (g_idle_ticks == 175) {
+            // Dismiss ComboBox dropdown and Esc back to Main Menu
+            wa_inject_mouse_button(p, 0, true, 158, 271);
+        } else if (g_idle_ticks == 177) {
+            wa_inject_mouse_button(p, 0, false, 158, 271);
+        } else if (g_idle_ticks == 185) {
+            wa_inject_key(p, 0x1bu, true);
+        } else if (g_idle_ticks == 187) {
             wa_inject_key(p, 0x1bu, false);
-        } else if (g_idle_ticks == 195) {
+        } else if (g_idle_ticks == 220) {
             if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Multiplay to Main Menu!\n"); exit(24); }
+            printf("[WA ModesSmoke] Esc returned to Main Menu! Entering Network/Wi-Fi (197, 342)...\n"); fflush(stdout);
+            wa_inject_mouse_move(p, 197, 342);
+            wa_inject_mouse_button(p, 0, true, 197, 342);
+        } else if (g_idle_ticks == 222) {
+            wa_inject_mouse_button(p, 0, false, 197, 342);
+        } else if (g_idle_ticks == 258) {
+            save_shot("network_screen.ppm");
+            printf("[WA ModesSmoke] Clicking LAN Icon (174, 120)...\n"); fflush(stdout);
+            wa_inject_mouse_move(p, 174, 120);
+            wa_inject_mouse_button(p, 0, true, 174, 120);
+        } else if (g_idle_ticks == 260) {
+            wa_inject_mouse_button(p, 0, false, 174, 120);
+        } else if (g_idle_ticks == 300) {
+            save_shot("wifi_lan_lobby.ppm");
+            wa_inject_key(p, 0x1bu, true);
+        } else if (g_idle_ticks == 302) {
+            wa_inject_key(p, 0x1bu, false);
+        } else if (g_idle_ticks == 335) {
+            wa_inject_key(p, 0x1bu, true);
+        } else if (g_idle_ticks == 337) {
+            wa_inject_key(p, 0x1bu, false);
+        } else if (g_idle_ticks == 370) {
+            if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Network to Main Menu!\n"); exit(28); }
             printf("[WA ModesSmoke] Esc returned to Main Menu! Entering Options (443, 342)...\n"); fflush(stdout);
             wa_inject_mouse_move(p, 443, 342);
             wa_inject_mouse_button(p, 0, true, 443, 342);
-        } else if (g_idle_ticks == 197) {
+        } else if (g_idle_ticks == 372) {
             wa_inject_mouse_button(p, 0, false, 443, 342);
-        } else if (g_idle_ticks == 235) {
+        } else if (g_idle_ticks == 410) {
             if (has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Options did not open\n"); exit(25); }
             wa_inject_key(p, 0x1bu, true);
-        } else if (g_idle_ticks == 237) {
+        } else if (g_idle_ticks == 412) {
             wa_inject_key(p, 0x1bu, false);
-        } else if (g_idle_ticks == 270) {
+        } else if (g_idle_ticks == 445) {
             if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Options to Main Menu!\n"); exit(26); }
-            printf("[WA ModesSmoke] PASS: Navigated Single Player, Multiplay, Options + Esc-back cleanly (presents=%llu)\n",
+            printf("[WA ModesSmoke] PASS: Navigated Single Player, Multiplay (+ComboBox text & click), Network (Wi-Fi/LAN lobby!), Options + Esc-back cleanly (presents=%llu)\n",
                    (unsigned long long)p->present_count);
             fflush(stdout);
             longjmp(g_exit_jmp, 1);
@@ -262,11 +337,113 @@ static void on_idle(WAProcess* p) {
     }
 }
 
+static uint32_t call_ws(WAProcess* p, const char* name, int nargs, const uint32_t* args) {
+    CpuContext* c = &p->cpu;
+    uint32_t saved_esp = c->esp;
+    for (int i = nargs - 1; i >= 0; i--) push32(c, args[i]);
+    push32(c, 0xdeadbeefu);
+    if (!wa_net_call(p, "WS2_32.dll", name)) {
+        fprintf(stderr, "[WA NetLoopback] FAIL: unhandled Winsock call %s\n", name);
+        exit(30);
+    }
+    c->esp = saved_esp;
+    return c->eax;
+}
+
+static int run_net_loopback_test(void) {
+    uint8_t* arena = (uint8_t*)mmap(NULL, WA_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) { perror("mmap"); return 1; }
+    WAProcess* p = (WAProcess*)calloc(1, sizeof(WAProcess));
+    wa_process_init(p, arena, ".", ".");
+    uint32_t wsa_va = wa_heap_alloc(p, 512, true);
+    uint32_t a_start[2] = {0x0202u, wsa_va};
+    if (call_ws(p, "WSAStartup", 2, a_start) != 0u) { fprintf(stderr, "WSAStartup failed\n"); return 31; }
+
+    uint32_t a_sock[3] = {2u, 1u, 6u}; // AF_INET, SOCK_STREAM, IPPROTO_TCP
+    uint32_t srv = call_ws(p, "socket", 3, a_sock);
+    uint32_t cli = call_ws(p, "socket", 3, a_sock);
+    if (srv == 0xffffffffu || cli == 0xffffffffu) { fprintf(stderr, "socket() failed\n"); return 32; }
+
+    uint32_t sa_va = wa_heap_alloc(p, 32, true);
+    mem_wr16(arena, sa_va + 0u, 2u); // AF_INET
+    mem_wr16(arena, sa_va + 2u, 0u); // ephemeral port
+    mem_wr32(arena, sa_va + 4u, 0x0100007fu); // 127.0.0.1 in network byte order
+    uint32_t a_bind[3] = {srv, sa_va, 16u};
+    if (call_ws(p, "bind", 3, a_bind) != 0u) { fprintf(stderr, "bind() failed\n"); return 33; }
+
+    uint32_t namelen_va = wa_heap_alloc(p, 4, true);
+    mem_wr32(arena, namelen_va, 16u);
+    uint32_t a_gsn[3] = {srv, sa_va, namelen_va};
+    if (call_ws(p, "getsockname", 3, a_gsn) != 0u) { fprintf(stderr, "getsockname() failed\n"); return 34; }
+    uint16_t net_port = mem_rd16(arena, sa_va + 2u);
+    uint16_t host_port = (uint16_t)(((net_port & 0xffu) << 8) | ((net_port >> 8) & 0xffu));
+
+    uint32_t a_listen[2] = {srv, 4u};
+    if (call_ws(p, "listen", 2, a_listen) != 0u) { fprintf(stderr, "listen() failed\n"); return 35; }
+
+    // Register WSAAsyncSelect on server socket and connect from client
+    uint32_t a_async[4] = {srv, 0x10001u, 0x047bu, 0x3fu};
+    if (call_ws(p, "WSAAsyncSelect", 4, a_async) != 0u) { fprintf(stderr, "WSAAsyncSelect() failed\n"); return 36; }
+
+    uint32_t a_conn[3] = {cli, sa_va, 16u};
+    if (call_ws(p, "connect", 3, a_conn) != 0u) { fprintf(stderr, "connect() failed\n"); return 37; }
+
+    // Poll until FD_ACCEPT is posted to message queue
+    bool saw_accept = false;
+    for (int i = 0; i < 20 && !saw_accept; i++) {
+        wa_net_poll(p);
+        for (uint32_t m = 0; m < p->msg_count; m++) {
+            uint32_t idx = (p->msg_head + m) % WA_MAX_MSGS;
+            if (p->msgs[idx].msg == 0x047bu && p->msgs[idx].wparam == srv && (p->msgs[idx].lparam & 0x08u)) {
+                saw_accept = true;
+            }
+        }
+    }
+    if (!saw_accept) { fprintf(stderr, "WSAAsyncSelect did not post FD_ACCEPT!\n"); return 38; }
+
+    uint32_t peer_va = wa_heap_alloc(p, 32, true);
+    uint32_t peerlen_va = wa_heap_alloc(p, 4, true);
+    mem_wr32(arena, peerlen_va, 16u);
+    uint32_t a_acc[5] = {srv, peer_va, peerlen_va, 0u, 0u};
+    uint32_t acc = call_ws(p, "WSAAccept", 5, a_acc);
+    if (acc == 0xffffffffu) { fprintf(stderr, "WSAAccept() failed\n"); return 39; }
+
+    const char* msg = "WORMS_WIFI_OK";
+    uint32_t tx_va = wa_heap_alloc(p, 64, true);
+    uint32_t rx_va = wa_heap_alloc(p, 64, true);
+    memcpy(arena + tx_va, msg, strlen(msg) + 1);
+    uint32_t a_send[4] = {cli, tx_va, (uint32_t)strlen(msg), 0u};
+    if (call_ws(p, "send", 4, a_send) != (uint32_t)strlen(msg)) { fprintf(stderr, "send() failed\n"); return 40; }
+    uint32_t a_recv[4] = {acc, rx_va, 63u, 0u};
+    uint32_t got = call_ws(p, "recv", 4, a_recv);
+    if (got != (uint32_t)strlen(msg) || strcmp((const char*)(arena + rx_va), msg) != 0) {
+        fprintf(stderr, "recv() mismatch: got=%u '%s'\n", got, (const char*)(arena + rx_va));
+        return 41;
+    }
+
+    uint32_t a_cl1[1] = {acc}, a_cl2[1] = {cli}, a_cl3[1] = {srv};
+    call_ws(p, "closesocket", 1, a_cl1);
+    call_ws(p, "closesocket", 1, a_cl2);
+    call_ws(p, "closesocket", 1, a_cl3);
+    call_ws(p, "WSACleanup", 0, NULL);
+
+    printf("[WA NetLoopback] PASS: real POSIX Winsock2 TCP host<->client + WSAAsyncSelect FD_ACCEPT + payload '%s' on port %u!\n",
+           (const char*)(arena + rx_va), host_port);
+    fflush(stdout);
+    wa_process_destroy(p);
+    free(p);
+    munmap(arena, WA_ARENA_SIZE);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && strcmp(argv[1], "--net-loopback") == 0) {
+        return run_net_loopback_test();
+    }
     if (argc < 3 || (strcmp(argv[1], "--boot") != 0 && strcmp(argv[1], "--display") != 0 &&
                      strcmp(argv[1], "--playtest") != 0 && strcmp(argv[1], "--verify-saves") != 0 &&
                      strcmp(argv[1], "--quit") != 0 && strcmp(argv[1], "--modes-smoke") != 0)) {
-        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--verify-saves|--quit|--modes-smoke <game_dir> [dump.ppm|out_dir]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--verify-saves|--quit|--modes-smoke|--net-loopback <game_dir> [dump.ppm|out_dir]\n", argv[0]);
         return 1;
     }
     const char* game_dir = argv[2];
@@ -283,6 +460,7 @@ int main(int argc, char** argv) {
     }
     if (strcmp(argv[1], "--modes-smoke") == 0) {
         g_modes_smoke = true;
+        if (argc >= 4) g_out_dir = argv[3];
     }
     const char* save_dir = getenv("WA_SAVE_DIR");
     char tmp_save[256];

@@ -296,10 +296,12 @@ typedef struct WAProcess {
     int32_t gl_vp_x, gl_vp_y, gl_vp_w, gl_vp_h;
     uint32_t gl_str_va[4];
 
-    // Audio state
+    // Audio, coroutine & networking state
     void* audio_state;
     bool audio_muted;
     bool audio_paused;
+    void* coro_state;
+    void* net_state;
 
     // Android AAssetManager + dir_index VFS state
     void* android_asset_mgr;
@@ -375,6 +377,9 @@ bool wa_shell_misc_call(WAProcess* p, const char* dll, const char* name);
 void wa_ui_init(WAProcess* p);
 void wa_gdi_init(WAProcess* p);
 void wa_audio_destroy(WAProcess* p);
+void wa_coroutine_destroy_all(WAProcess* p);
+void wa_net_poll(WAProcess* p);
+void wa_net_destroy(WAProcess* p);
 void wa_leadtools_destroy(void);
 bool wa_dsound_com_call(WAProcess* p, uint32_t va);
 void wa_audio_mix_frames(WAProcess* p, float* out_stereo, uint32_t frame_count);
