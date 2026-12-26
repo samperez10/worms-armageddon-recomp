@@ -44,9 +44,3 @@ Native **Android ARM64** port of **Worms Armageddon v3.8.1**, built for smooth t
 1. Download **`worms-armageddon-arm64.apk`** from the [latest release](https://github.com/samperez10/worms-armageddon-recomp/releases/tag/latest-apk).
 2. Install on any **Android ARM64 (`arm64-v8a`)** device (Android 8.0+).
 3. Launch and play — no extra files or emulators required.
-
----
-
-## Tags
-
-`worms-armageddon` `worms-armageddon-android` `worms-android` `android-port` `arm64` `static-recompilation` `classic-pc-games` `turn-based-strategy` `artillery-game` `wifi-multiplayer` `lan-multiplayer` `local-multiplayer` `touch-controls` `gamepad-support` `retrogaming` `team17`
