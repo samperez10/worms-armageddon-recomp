@@ -86,6 +86,7 @@ typedef struct {
     bool on_main_menu;
     bool wp_open;
     bool esc_menu_open;
+    bool can_switch_worm;
     int32_t wp_slide_t;
     int32_t wp_src_x, wp_src_y, wp_src_w, wp_src_h;
     int32_t wp_dst_x, wp_dst_y, wp_dst_w, wp_dst_h;
@@ -261,6 +262,7 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     WAWeaponPanelInfo wpi;
     bool wp_open_now = in_match_now && wa_ui_get_weapon_panel_info(p, &wpi);
     bool esc_open_now = in_match_now && wa_ui_is_esc_menu_open(p);
+    bool can_switch_now = in_match_now && wa_ui_can_switch_worm(p);
 
     // Zero-copy pointer swap with render thread + condvar wake
     pthread_mutex_lock(&s->fb_lock);
@@ -279,6 +281,7 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     s->on_main_menu = on_mm;
     s->wp_open = wp_open_now;
     s->esc_menu_open = esc_open_now;
+    s->can_switch_worm = can_switch_now;
     if (wp_open_now) {
         s->wp_slide_t = wpi.slide_t;
         s->wp_src_x = wpi.panel_x;
@@ -925,6 +928,7 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeSetDisplayOptions(
     s->aspect_fill = (aspectFill != JNI_FALSE);
     s->linear_filter = (linearFilter != JNI_FALSE);
     s->muted = (muted != JNI_FALSE);
+    s->proc.audio_muted = s->muted;
     signal_render(s, true);
 }
 
@@ -1042,6 +1046,7 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeGetUiState(
     if (s->on_main_menu) mask |= 8;
     if (s->wp_open) mask |= 16;
     if (s->esc_menu_open) mask |= 32;
+    if (s->can_switch_worm) mask |= 64;
     pthread_mutex_unlock(&s->fb_lock);
     return mask;
 }

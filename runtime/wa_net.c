@@ -178,6 +178,31 @@ static uint32_t find_local_wifi_ipv4(void) {
     return htonl(INADDR_LOOPBACK);
 }
 
+static uint32_t find_wifi_broadcast_ipv4(void) {
+    struct ifaddrs* ifa = NULL;
+    uint32_t fallback = 0u;
+    uint32_t best = 0u;
+    if (getifaddrs(&ifa) == 0 && ifa) {
+        for (struct ifaddrs* it = ifa; it; it = it->ifa_next) {
+            if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+            if (!(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK)) continue;
+            if (!(it->ifa_flags & IFF_BROADCAST) || !it->ifa_broadaddr) continue;
+            if (it->ifa_broadaddr->sa_family != AF_INET) continue;
+            uint32_t bcast = ((const struct sockaddr_in*)it->ifa_broadaddr)->sin_addr.s_addr;
+            if (!bcast || bcast == htonl(INADDR_BROADCAST)) continue;
+            if (it->ifa_name && (!strncasecmp(it->ifa_name, "wlan", 4) ||
+                                 !strncasecmp(it->ifa_name, "ap", 2) ||
+                                 !strncasecmp(it->ifa_name, "swlan", 5))) {
+                best = bcast;
+                break;
+            }
+            if (!fallback) fallback = bcast;
+        }
+        freeifaddrs(ifa);
+    }
+    return best ? best : fallback;
+}
+
 static uint32_t fill_guest_hostent(WAProcess* p, WANetState* st, const char* name, uint32_t ipv4_net) {
     // Persistent guest hostent block (256 bytes):
     // +0: hostent (16B: h_name, h_aliases, h_addrtype, h_length, h_addr_list)
@@ -451,6 +476,9 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             }
             int one = 1;
             (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            if (p_type == SOCK_DGRAM) {
+                (void)setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+            }
             uint32_t h = alloc_sock_slot(st, fd, p_type);
             if (h == WA_INVALID_SOCKET) {
                 close(fd);
@@ -499,6 +527,40 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
                 st->wsa_last_error = 0u;
                 wa_ret(c, 2, 0u);
             }
+            return true;
+        }
+        if (!strcmp(name, "accept")) {
+            WASocket* s = get_sock(st, wa_arg(c, 0));
+            uint32_t addr_va = wa_arg(c, 1), addrlen_va = wa_arg(c, 2);
+            if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 3, WA_INVALID_SOCKET); return true; }
+            struct sockaddr_in sa;
+            socklen_t slen = sizeof(sa);
+            int cfd = accept(s->fd, (struct sockaddr*)&sa, &slen);
+            if (cfd < 0) {
+                st->wsa_last_error = errno_to_wsa(errno);
+                wa_ret(c, 3, WA_INVALID_SOCKET);
+                return true;
+            }
+            uint32_t nh = alloc_sock_slot(st, cfd, SOCK_STREAM);
+            if (nh == WA_INVALID_SOCKET) {
+                close(cfd);
+                st->wsa_last_error = 10024u;
+                wa_ret(c, 3, WA_INVALID_SOCKET);
+                return true;
+            }
+            WASocket* ns = get_sock(st, nh);
+            if (ns) {
+                ns->connected = true;
+                ns->nonblock = s->nonblock;
+                set_fd_nonblock(cfd, ns->nonblock);
+                ns->async_hwnd = s->async_hwnd;
+                ns->async_msg = s->async_msg;
+                ns->async_mask = s->async_mask;
+                ns->write_ready_pending = ((ns->async_mask & WA_FD_WRITE) != 0u);
+            }
+            write_guest_sockaddr_in(c->mem, addr_va, addrlen_va, &sa);
+            st->wsa_last_error = 0u;
+            wa_ret(c, 3, nh);
             return true;
         }
         if (!strcmp(name, "WSAAccept")) {
@@ -627,6 +689,36 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             }
             return true;
         }
+        if (!strcmp(name, "getsockopt")) {
+            WASocket* s = get_sock(st, wa_arg(c, 0));
+            uint32_t level = wa_arg(c, 1), optname = wa_arg(c, 2), optval_va = wa_arg(c, 3), optlen_va = wa_arg(c, 4);
+            if (!s) { st->wsa_last_error = 10038u; wa_ret(c, 5, 0xffffffffu); return true; }
+            int val = 0;
+            socklen_t slen = sizeof(val);
+            int rc = 0;
+            if (level == 0xffffu) { // SOL_SOCKET
+                if (optname == 0x1007u) { // SO_ERROR
+                    rc = getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &val, &slen);
+                    if (rc == 0) val = (int)errno_to_wsa(val);
+                } else if (optname == 0x1008u) { // SO_TYPE
+                    val = (s->type == SOCK_DGRAM) ? 2 : 1;
+                } else if (optname == 0x0020u) { // SO_BROADCAST
+                    rc = getsockopt(s->fd, SOL_SOCKET, SO_BROADCAST, &val, &slen);
+                } else if (optname == 0x0004u) { // SO_REUSEADDR
+                    rc = getsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, &val, &slen);
+                }
+            }
+            if (rc < 0) {
+                st->wsa_last_error = errno_to_wsa(errno);
+                wa_ret(c, 5, 0xffffffffu);
+            } else {
+                if (optval_va) mem_wr32(c->mem, optval_va, (uint32_t)val);
+                if (optlen_va) mem_wr32(c->mem, optlen_va, 4u);
+                st->wsa_last_error = 0u;
+                wa_ret(c, 5, 0u);
+            }
+            return true;
+        }
         if (!strcmp(name, "setsockopt")) {
             WASocket* s = get_sock(st, wa_arg(c, 0));
             uint32_t level = wa_arg(c, 1), optname = wa_arg(c, 2), optval_va = wa_arg(c, 3), optlen = wa_arg(c, 4);
@@ -699,6 +791,17 @@ bool wa_net_call(WAProcess* p, const char* dll, const char* name) {
             struct sockaddr_in sa;
             read_guest_sockaddr_in(c->mem, to_va, &sa);
             ssize_t r = sendto(s->fd, c->mem + buf_va, len, MSG_NOSIGNAL, (struct sockaddr*)&sa, sizeof(sa));
+            // On Android phones with mobile data + Wi-Fi or hotspot active, 255.255.255.255
+            // broadcasts can miss the Wi-Fi LAN interface; mirror onto the Wi-Fi subnet broadcast!
+            if (s->type == SOCK_DGRAM && sa.sin_addr.s_addr == htonl(INADDR_BROADCAST)) {
+                uint32_t wb = find_wifi_broadcast_ipv4();
+                if (wb) {
+                    struct sockaddr_in bsa = sa;
+                    bsa.sin_addr.s_addr = wb;
+                    ssize_t r2 = sendto(s->fd, c->mem + buf_va, len, MSG_NOSIGNAL, (struct sockaddr*)&bsa, sizeof(bsa));
+                    if (r < 0 && r2 >= 0) r = r2;
+                }
+            }
             if (r < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
                 wa_ret(c, 6, 0xffffffffu);

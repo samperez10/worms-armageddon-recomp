@@ -182,9 +182,13 @@ static void on_idle(WAProcess* p) {
                             (int)wpi.open, wpi.panel_w, wpi.panel_h);
                     exit(14);
                 }
-                printf("[WA Playtest] Weapon Panel OPEN: rect=(%d,%d %dx%d) slide=0x%x\n",
-                       wpi.panel_x, wpi.panel_y, wpi.panel_w, wpi.panel_h, wpi.slide_t);
+                printf("[WA Playtest] Weapon Panel OPEN: rect=(%d,%d %dx%d) slide=0x%x can_switch_worm=%d\n",
+                       wpi.panel_x, wpi.panel_y, wpi.panel_w, wpi.panel_h, wpi.slide_t, (int)wa_ui_can_switch_worm(p));
                 fflush(stdout);
+                if (wa_ui_can_switch_worm(p)) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Quickstart scheme should have Select Worm disabled!\n");
+                    exit(18);
+                }
                 save_shot("05_weapon_panel.ppm");
                 // Tap Grenade slot (Row 2 = F2, Col 1 -> panel-local ~(44, 74)) by exact screen coords!
                 int32_t gx = wpi.panel_x + 44;
@@ -476,12 +480,52 @@ static int run_net_loopback_test(void) {
     }
 
     uint32_t a_cl1[1] = {acc}, a_cl2[1] = {cli}, a_cl3[1] = {srv};
+    // Verify getsockopt(SO_ERROR) + standard 3-arg accept() + UDP sendto/recvfrom loopback!
+    uint32_t optval_va = wa_heap_alloc(p, 4, true);
+    uint32_t optlen_va = wa_heap_alloc(p, 4, true);
+    mem_wr32(arena, optlen_va, 4u);
+    uint32_t a_gso[5] = {cli, 0xffffu, 0x1007u, optval_va, optlen_va};
+    if (call_ws(p, "getsockopt", 5, a_gso) != 0u || mem_rd32(arena, optval_va) != 0u) {
+        fprintf(stderr, "getsockopt(SO_ERROR) failed\n"); return 42;
+    }
+    uint32_t cli2 = call_ws(p, "socket", 3, a_sock);
+    uint32_t a_conn2[3] = {cli2, sa_va, 16u};
+    if (call_ws(p, "connect", 3, a_conn2) != 0u) { fprintf(stderr, "connect2 failed\n"); return 43; }
+    uint32_t a_acc3[3] = {srv, peer_va, peerlen_va};
+    uint32_t acc2 = call_ws(p, "accept", 3, a_acc3);
+    if (acc2 == 0xffffffffu) { fprintf(stderr, "3-arg accept() failed\n"); return 44; }
+    uint32_t a_cl4[1] = {acc2}, a_cl5[1] = {cli2};
+    call_ws(p, "closesocket", 1, a_cl4);
+    call_ws(p, "closesocket", 1, a_cl5);
+
+    uint32_t a_usock[3] = {2u, 2u, 17u}; // AF_INET, SOCK_DGRAM, IPPROTO_UDP
+    uint32_t usrv = call_ws(p, "socket", 3, a_usock);
+    uint32_t ucli = call_ws(p, "socket", 3, a_usock);
+    uint32_t usa_va = wa_heap_alloc(p, 32, true);
+    mem_wr16(arena, usa_va + 0u, 2u);
+    mem_wr16(arena, usa_va + 2u, 0u);
+    mem_wr32(arena, usa_va + 4u, 0x0100007fu);
+    uint32_t a_ubind[3] = {usrv, usa_va, 16u};
+    if (call_ws(p, "bind", 3, a_ubind) != 0u) { fprintf(stderr, "udp bind failed\n"); return 45; }
+    uint32_t a_ugsn[3] = {usrv, usa_va, namelen_va};
+    call_ws(p, "getsockname", 3, a_ugsn);
+    uint32_t a_usto[6] = {ucli, tx_va, (uint32_t)strlen(msg), 0u, usa_va, 16u};
+    if (call_ws(p, "sendto", 6, a_usto) != (uint32_t)strlen(msg)) { fprintf(stderr, "udp sendto failed\n"); return 46; }
+    uint32_t urx_va = wa_heap_alloc(p, 64, true);
+    uint32_t a_urfm[6] = {usrv, urx_va, 63u, 0u, peer_va, peerlen_va};
+    if (call_ws(p, "recvfrom", 6, a_urfm) != (uint32_t)strlen(msg) || strcmp((const char*)(arena + urx_va), msg) != 0) {
+        fprintf(stderr, "udp recvfrom mismatch\n"); return 47;
+    }
+    uint32_t a_clu1[1] = {usrv}, a_clu2[1] = {ucli};
+    call_ws(p, "closesocket", 1, a_clu1);
+    call_ws(p, "closesocket", 1, a_clu2);
+
     call_ws(p, "closesocket", 1, a_cl1);
     call_ws(p, "closesocket", 1, a_cl2);
     call_ws(p, "closesocket", 1, a_cl3);
     call_ws(p, "WSACleanup", 0, NULL);
 
-    printf("[WA NetLoopback] PASS: real POSIX Winsock2 TCP host<->client + WSAAsyncSelect FD_ACCEPT + payload '%s' on port %u!\n",
+    printf("[WA NetLoopback] PASS: real POSIX Winsock2 TCP (WSAAccept + accept + getsockopt) + UDP + WSAAsyncSelect FD_ACCEPT + payload '%s' on port %u!\n",
            (const char*)(arena + rx_va), host_port);
     fflush(stdout);
     wa_process_destroy(p);

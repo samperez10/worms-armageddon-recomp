@@ -488,6 +488,12 @@ void wa_set_resolution(WAProcess* p, uint32_t w, uint32_t h) {
     const char* opt = "Software\\Team17SoftwareLTD\\WormsArmageddon\\Options";
     reg_set_dword(p, opt, "DisplayXSize", w);
     reg_set_dword(p, opt, "DisplayYSize", h);
+    // Also sync WA.exe's cached display-size globals (0x0088c7ec / 0x0088c7f0) so
+    // resolution changes take effect on the very next match without restarting!
+    if (p->cpu.mem) {
+        mem_wr32(p->cpu.mem, 0x0088c7ecu, w);
+        mem_wr32(p->cpu.mem, 0x0088c7f0u, h);
+    }
     wa_registry_save(p);
 }
 

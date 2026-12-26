@@ -338,6 +338,7 @@ typedef struct {
 
 bool wa_ui_get_weapon_panel_info(WAProcess* p, WAWeaponPanelInfo* out);
 bool wa_ui_is_esc_menu_open(WAProcess* p);
+bool wa_ui_can_switch_worm(WAProcess* p);
 bool wa_ui_quit_match_to_menu(WAProcess* p);
 void wa_ui_sync_in_match_cursor(WAProcess* p, int32_t gx, int32_t gy);
 

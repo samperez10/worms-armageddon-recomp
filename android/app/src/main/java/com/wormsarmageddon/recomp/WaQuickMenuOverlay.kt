@@ -40,7 +40,6 @@ class WaQuickMenuOverlay(
 ) : FrameLayout(context) {
 
     interface Callbacks {
-        fun onSelectResolution(w: Int, h: Int)
         fun onToggleAspectFill(aspectFill: Boolean)
         fun onToggleMuted(muted: Boolean)
         fun onToggleTouchControls(enabled: Boolean)
@@ -55,8 +54,7 @@ class WaQuickMenuOverlay(
 
     data class State(
         val inMatch: Boolean = false,
-        val resW: Int = 800,
-        val resH: Int = 600,
+        val canSwitchWorm: Boolean = false,
         val aspectFill: Boolean = false,
         val muted: Boolean = false,
         val touchControls: Boolean = true,
@@ -97,7 +95,6 @@ class WaQuickMenuOverlay(
     private val drawerContainer: FrameLayout
     private val drawerWidthPx = dp(264)
 
-    private val resButtons = mutableListOf<Triple<TextView, Int, Int>>()
     private val fuseButtons = mutableListOf<Pair<TextView, Int>>()
     private val rowDisplayMode: ToggleRow
     private val rowMuteAudio: ToggleRow
@@ -106,6 +103,7 @@ class WaQuickMenuOverlay(
     private val wifiIpValue: TextView
     private val wifiCopyBadge: TextView
     private val matchSection: LinearLayout
+    private val switchWormRow: View
 
     private val idleFadeRunnable = Runnable {
         if (!expanded) {
@@ -212,59 +210,8 @@ class WaQuickMenuOverlay(
         header.addView(closeBtn, LinearLayout.LayoutParams(dp(34), dp(34)))
         list.addView(header)
 
-        // Section 1: Display & Audio (flattened to essentials)
+        // Section 1: Display & Audio (flattened to working, instant controls only)
         list.addView(makeSectionLabel("Display & audio", topPadDp = 2))
-
-        // Resolution 3-pill segmented control
-        val resCard = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
-                setColor(Tokens.SURFACE_ROW)
-                setStroke(dp(1), Tokens.BORDER_SUBTLE)
-            }
-        }
-        resCard.addView(TextView(context).apply {
-            text = "Match resolution"
-            setTextColor(Tokens.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(2), 0, 0, dp(6))
-        })
-        val resRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        val presets = listOf(
-            Triple("800×600", 800, 600),
-            Triple("1024×576", 1024, 576),
-            Triple("1280×720", 1280, 720)
-        )
-        presets.forEachIndexed { idx, (label, w, h) ->
-            val tv = TextView(context).apply {
-                text = label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                minHeight = dp(32)
-                setPadding(dp(4), dp(4), dp(4), dp(4))
-                isClickable = true
-                isFocusable = true
-                attachPressScale(this)
-                setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    state = state.copy(resW = w, resH = h)
-                    callbacks.onSelectResolution(w, h)
-                    renderState()
-                }
-            }
-            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (idx > 0) marginStart = dp(5)
-            }
-            resRow.addView(tv, lp)
-            resButtons.add(Triple(tv, w, h))
-        }
-        resCard.addView(resRow)
-        list.addView(resCard, rowLp())
 
         rowDisplayMode = ToggleRow("Display mode", onLabel = "FILL", offLabel = "FIT") {
             val next = !state.aspectFill
@@ -356,14 +303,17 @@ class WaQuickMenuOverlay(
             close()
             callbacks.onFocusWorm()
         }.view, rowLp())
-        matchSection.addView(ActionRow("Pause match") {
+        matchSection.addView(ActionRow("Pause / Match menu") {
             close()
             callbacks.onPauseMatch()
         }.view, rowLp())
-        matchSection.addView(ActionRow("Switch worm") {
+        switchWormRow = ActionRow("Switch worm") {
             close()
             callbacks.onSwitchWorm()
-        }.view, rowLp())
+        }.view.also {
+            it.visibility = View.GONE
+            matchSection.addView(it, rowLp())
+        }
 
         // Grenade fuse 1s-5s compact segmented selector
         val fuseCard = LinearLayout(context).apply {
@@ -376,13 +326,23 @@ class WaQuickMenuOverlay(
                 setStroke(dp(1), Tokens.BORDER_SUBTLE)
             }
         }
-        fuseCard.addView(TextView(context).apply {
+        val fuseHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), dp(6))
+        }
+        fuseHeader.addView(TextView(context).apply {
             text = "Grenade fuse"
             setTextColor(Tokens.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(2), 0, 0, dp(6))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        fuseHeader.addView(TextView(context).apply {
+            text = "Timed weapons"
+            setTextColor(Tokens.TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
         })
+        fuseCard.addView(fuseHeader)
         val fuseRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         for (sec in 1..5) {
             val tv = TextView(context).apply {
@@ -563,9 +523,6 @@ class WaQuickMenuOverlay(
     }
 
     private fun renderState() {
-        for ((tv, w, h) in resButtons) {
-            styleSegmentPill(tv, state.resW == w && state.resH == h)
-        }
         rowDisplayMode.setChecked(state.aspectFill)
         rowMuteAudio.setChecked(state.muted)
         rowTouchControls.setChecked(state.touchControls)
@@ -580,6 +537,7 @@ class WaQuickMenuOverlay(
         }
 
         matchSection.visibility = if (state.inMatch) View.VISIBLE else View.GONE
+        switchWormRow.visibility = if (state.inMatch && state.canSwitchWorm) View.VISIBLE else View.GONE
         for ((tv, sec) in fuseButtons) {
             styleSegmentPill(tv, state.fuseSeconds == sec)
         }

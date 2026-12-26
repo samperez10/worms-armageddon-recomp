@@ -74,6 +74,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val STATE_ON_MAIN_MENU = 8
         private const val STATE_WEAPON_PANEL_OPEN = 16
         private const val STATE_ESC_MENU_OPEN = 32
+        private const val STATE_CAN_SWITCH_WORM = 64
     }
 
     private external fun nativeStartGame(
@@ -134,6 +135,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var weaponPanelOpen = false
     private var escMenuOpen = false
+    private var canSwitchWorm = false
     private var userPannedCamera = false
 
     // Virtual stick / hardware gamepad edge-triggered directional state
@@ -194,11 +196,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     inMatch = nowInMatch
                     weaponPanelOpen = false
                     escMenuOpen = false
+                    canSwitchWorm = false
                     userPannedCamera = false
                     touchHud.inMatch = nowInMatch
                     touchHud.weaponPanelOpen = false
                     touchHud.escMenuOpen = false
                     updateMatchControlsVisibility()
+                    syncQuickMenuState()
+                }
+                val nowCanSwitch = nowInMatch && ((mask and STATE_CAN_SWITCH_WORM) != 0)
+                if (nowCanSwitch != canSwitchWorm) {
+                    canSwitchWorm = nowCanSwitch
                     syncQuickMenuState()
                 }
                 val nowWpOpen = nowInMatch && ((mask and STATE_WEAPON_PANEL_OPEN) != 0)
@@ -333,11 +341,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         quickMenu = WaQuickMenuOverlay(
             this,
             object : WaQuickMenuOverlay.Callbacks {
-                override fun onSelectResolution(w: Int, h: Int) {
-                    resW = w; resH = h
-                    savePrefs()
-                    if (sessionId != 0L) nativeSetResolution(sessionId, w, h)
-                }
                 override fun onToggleAspectFill(aspectFill: Boolean) {
                     this@MainActivity.aspectFill = aspectFill
                     savePrefs()
@@ -502,8 +505,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         quickMenu.updateState(
             WaQuickMenuOverlay.State(
                 inMatch = inMatch,
-                resW = resW,
-                resH = resH,
+                canSwitchWorm = canSwitchWorm,
                 aspectFill = aspectFill,
                 muted = muted,
                 touchControls = hudEnabled,
@@ -1078,9 +1080,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun loadPrefs() {
+        val dm = resources.displayMetrics
+        val longSide = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1)
+        val shortSide = minOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1)
+        val isWidescreen = (longSide.toFloat() / shortSide.toFloat()) >= 1.55f
+        // Auto-select native 16:9 (1024x576) on widescreen phones/tablets, 4:3 (800x600) on 4:3 tablets
+        resW = if (isWidescreen) 1024 else 800
+        resH = if (isWidescreen) 576 else 600
         val p = getSharedPreferences(PREFS, MODE_PRIVATE)
-        resW = p.getInt(KEY_RES_W, 800)
-        resH = p.getInt(KEY_RES_H, 600)
         aspectFill = p.getBoolean(KEY_ASPECT_FILL, false)
         muted = p.getBoolean(KEY_MUTED, false)
         hudEnabled = p.getBoolean(KEY_HUD_ENABLED, true)

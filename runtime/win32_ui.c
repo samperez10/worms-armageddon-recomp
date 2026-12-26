@@ -77,8 +77,13 @@ static void destroy_window_recursive(WAProcess* p, uint32_t hwnd);
 
 static const char* maybe_relabel_wifi_text(const char* s) {
     if (!s) return "";
-    if (!strcasecmp(s, "TCP/IP")) return "Wi-Fi / LAN";
+    if (!strcasecmp(s, "TCP/IP") || !strcasecmp(s, "IPX/SPX") || !strcasecmp(s, "Local network")) return "Wi-Fi / LAN";
     if (!strcasecmp(s, "Direct TCP/IP")) return "Join by Wi-Fi IP";
+    if (!strcasecmp(s, "Local area network game") || !strcasecmp(s, "LOCAL NETWORK")) return "Wi-Fi / LAN Game";
+    if (strcasestr(s, "IPX/SPX and TCP/IP")) return "Wi-Fi / LAN multiplayer protocol.";
+    if (strcasestr(s, "local area network")) return "Tap to host or join a Wi-Fi / LAN game.";
+    if (strcasestr(s, "for TCP/IP play") || strcasestr(s, "for IPX/SPX play")) return "Unable to initialise Wi-Fi / LAN network!";
+    if (strcasestr(s, "TCP Protocol Detected")) return "Wi-Fi / LAN Ready";
     return s;
 }
 
@@ -640,6 +645,14 @@ bool wa_ui_is_esc_menu_open(WAProcess* p) {
     if (!session) return false;
     uint32_t esc_state = mem_rd32(p->cpu.mem, session + 0x434u);
     return esc_state == 1u || esc_state == 2u;
+}
+
+bool wa_ui_can_switch_worm(WAProcess* p) {
+    uint32_t game_env = 0;
+    uint32_t session = wa_get_in_match_session(p, NULL, &game_env);
+    if (!session || !game_env) return false;
+    // WA.exe 0x55a7ae: Tab (action 1) is only processed when *(uint32_t*)(game_env + 0x5ec) != 0
+    return mem_rd32(p->cpu.mem, game_env + 0x5ecu) != 0u;
 }
 
 bool wa_ui_quit_match_to_menu(WAProcess* p) {
