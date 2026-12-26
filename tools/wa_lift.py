@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Worms Armageddon v3.8.1 (GOG, PE32) to C11 static lifter."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import sys
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS_DIR))
+
+import pefile
+from lift import lift_module
+
+WA_EXE_NAME = "WA.exe"
+WA_EXE_SHA256 = "10d8172b5761bb5a1cb4ec219fdaca5015c0b86b6638c8dbcc8f5d0618c0a8b9"
+WA_NUM_TUS = 16
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("gamefiles", type=Path, help="Directory containing WA.exe and DATA/")
+    parser.add_argument("-o", "--out", type=Path, required=True, help="Output directory for generated C")
+    args = parser.parse_args()
+
+    exe_path = args.gamefiles / WA_EXE_NAME
+    if not exe_path.is_file():
+        raise FileNotFoundError(f"Expected Worms Armageddon executable at {exe_path}")
+    digest = hashlib.sha256(exe_path.read_bytes()).hexdigest()
+    if digest != WA_EXE_SHA256:
+        raise ValueError(f"Unexpected WA.exe SHA-256: {digest} (expected {WA_EXE_SHA256})")
+
+    exe = pefile.PE(str(exe_path))
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    result = lift_module(
+        exe,
+        "exe",
+        args.out / "exe",
+        set(),
+        {},
+        WA_NUM_TUS,
+        prefix="wa",
+    )
+
+    header = [
+        "#pragma once",
+        f"#define WA_EXE_IMAGE_BASE 0x{result['image_base']:08x}u",
+        f"#define WA_EXE_IMAGE_SIZE 0x{result['image_size']:08x}u",
+        f"#define WA_EXE_ENTRY {result['oep']}u",
+    ]
+    (args.out / "wa_images.h").write_text("\n".join(header) + "\n", encoding="utf-8")
+    print(
+        f"wa exe: {result['functions']} functions, {result['emitted_instructions']} instructions, "
+        f"{sum(result['simd_emitted'].values())} vector operations",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

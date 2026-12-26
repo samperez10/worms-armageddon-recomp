@@ -1,0 +1,41 @@
+name: WA Host Lift & Tests
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ninja-build cmake
+          pip install pefile capstone unicorn
+      - name: Download WA assets from private release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p inputs/wa
+          gh release download assets-wa -p wa-assets.tar.gz
+          tar -xzf wa-assets.tar.gz -C inputs/wa
+      - name: Lift WA.exe and verify SIMD parity
+        run: |
+          python3 tools/wa_lift.py inputs/wa/WA.exe generated
+          python3 tests/compare_simd.py inputs/wa/WA.exe --generated generated/exe
+      - name: Build host runner and run CTest suite
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWA_ASSETS="$PWD/inputs/wa"
+          cmake --build build -j4
+          ctest --test-dir build --output-on-failure

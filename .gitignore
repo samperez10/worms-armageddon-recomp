@@ -1,0 +1,28 @@
+# Build & generated artifacts (never commit lifted code or retail assets)
+build/
+generated/
+inputs/
+signing/
+*.apk
+*.tar
+*.tar.gz
+*.png
+*.wav
+*.flac
+*.exe
+*.dll
+*.DLL
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+*.iml
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
