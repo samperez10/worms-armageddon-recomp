@@ -160,12 +160,32 @@ bool wa_resolve_path(WAProcess* p, const char* win_path, bool for_write, char* o
     }
     rel[n] = '\0';
 
-    // Strip leading C:/WA/ or C:/ or ./
-    const char* r = rel;
-    if (strncasecmp(r, "c:/wa/", 6) == 0) r += 6;
-    else if (strncasecmp(r, "c:/", 3) == 0) r += 3;
-    while (*r == '/') r++;
-    while (strncmp(r, "./", 2) == 0) r += 2;
+    // Strip leading C:/WA/ or C:/ and collapse //, /./, and ..
+    const char* raw_r = rel;
+    if (strncasecmp(raw_r, "c:/wa/", 6) == 0) raw_r += 6;
+    else if (strncasecmp(raw_r, "c:/", 3) == 0) raw_r += 3;
+    while (*raw_r == '/') raw_r++;
+
+    char norm_copy[1024], norm_rel[1024];
+    snprintf(norm_copy, sizeof(norm_copy), "%s", raw_r);
+    char* segs[64];
+    int depth = 0;
+    char* saveptr = NULL;
+    for (char* seg = strtok_r(norm_copy, "/", &saveptr); seg; seg = strtok_r(NULL, "/", &saveptr)) {
+        if (seg[0] == '\0' || strcmp(seg, ".") == 0) continue;
+        if (strcmp(seg, "..") == 0) { if (depth > 0) depth--; continue; }
+        if (depth < 64) segs[depth++] = seg;
+    }
+    size_t np = 0;
+    for (int i = 0; i < depth; i++) {
+        if (i > 0 && np + 1 < sizeof(norm_rel)) norm_rel[np++] = '/';
+        size_t sl = strlen(segs[i]);
+        if (np + sl >= sizeof(norm_rel)) sl = sizeof(norm_rel) - np - 1;
+        memcpy(norm_rel + np, segs[i], sl);
+        np += sl;
+    }
+    norm_rel[np] = '\0';
+    const char* r = norm_rel;
 
     if (p->save_dir && p->save_dir[0]) {
         char candidate[1024];
@@ -856,8 +876,13 @@ bool wa_kernel32_call(WAProcess* p, const char* name) {
         char pname[96];
         if (proc_va < 0x10000u) snprintf(pname, sizeof(pname), "ord_%u", proc_va);
         else snprintf(pname, sizeof(pname), "%s", (const char*)(c->mem + proc_va));
-        // Do not pretend to be Wine or expose debug-only probes
-        if (!strncasecmp(pname, "wine_", 5)) {
+        // Do not pretend to be Wine or expose optional debug/D3D9/help/session probes
+        if (!strncasecmp(pname, "wine_", 5) ||
+            !strcmp(pname, "Direct3DCreate9") ||
+            !strcmp(pname, "HtmlHelpA") ||
+            !strcmp(pname, "CorExitProcess") ||
+            !strcmp(pname, "MiniDumpWriteDump") ||
+            !strcmp(pname, "WTSRegisterSessionNotification")) {
             wa_ret(c, 2, 0u);
             return true;
         }
@@ -1711,8 +1736,18 @@ bool wa_kernel32_call(WAProcess* p, const char* name) {
         return true;
     }
     if (!strcmp(name, "CreateThread")) {
-        uint32_t tid_va = wa_arg(c, 5);
+        uint32_t start_va = wa_arg(c, 2), param = wa_arg(c, 3), tid_va = wa_arg(c, 5);
         if (tid_va) mem_wr32(c->mem, tid_va, 0x1010u);
+        // Synchronous replay (.WAgame) loader worker: sub_4e3b40 waits for byte[0x7a083c] != 0
+        // then calls sub_462df0(0x87d3f8, param). Run it inline so replay loading works single-threaded!
+        if (start_va == 0x004e3b40u) {
+            mem_wr8(c->mem, 0x007a083cu, 1u);
+            uint32_t saved_esp = c->esp;
+            push32(c, param);
+            push32(c, 0xdeadf010u);
+            recomp_dispatch(c, start_va);
+            c->esp = saved_esp;
+        }
         wa_ret(c, 6, 0x62000001u);
         return true;
     }

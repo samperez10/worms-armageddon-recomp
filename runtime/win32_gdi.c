@@ -687,7 +687,7 @@ bool wa_gdi32_call(WAProcess* p, const char* name) {
         !strcmp(name, "SetViewportExtEx") || !strcmp(name, "SetWindowExtEx")) {
         wa_ret(c, 4, 1u); return true;
     }
-    if (!strcmp(name, "ScaleViewportExtEx")) { wa_ret(c, 6, 1u); return true; }
+    if (!strcmp(name, "ScaleViewportExtEx") || !strcmp(name, "ScaleWindowExtEx")) { wa_ret(c, 6, 1u); return true; }
     if (!strcmp(name, "Escape")) { wa_ret(c, 5, 0u); return true; }
     if (!strcmp(name, "ChoosePixelFormat")) { wa_ret(c, 2, 1u); return true; }
     if (!strcmp(name, "SetPixelFormat")) { wa_ret(c, 3, 1u); return true; }

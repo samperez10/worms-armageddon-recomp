@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "wa_runtime.h"
 #include <ctype.h>
 #include <stdarg.h>
@@ -72,11 +73,16 @@ uint32_t wa_call_wndproc(WAProcess* p, uint32_t proc_va, uint32_t hwnd, uint32_t
     return c->eax;
 }
 
+static void destroy_window_recursive(WAProcess* p, uint32_t hwnd);
+
 static uint32_t def_window_proc(WAProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     WAWindow* w = find_win(p, hwnd);
     switch (msg) {
     case 0x0001u: return 0u; // WM_CREATE
     case 0x0081u: return 1u; // WM_NCCREATE
+    case 0x0010u: // WM_CLOSE
+        destroy_window_recursive(p, hwnd);
+        return 0u;
     case 0x0014u: return 1u; // WM_ERASEBKGND
     case 0x000cu: // WM_SETTEXT
         if (w && lp) snprintf(w->text, sizeof(w->text), "%s", (const char*)(p->cpu.mem + lp));
@@ -212,6 +218,15 @@ bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va) {
             notify_parent_cmd(p, w, 0x0400u); // EN_UPDATE
             notify_parent_cmd(p, w, 0x0300u); // EN_CHANGE
             res = 0u;
+        } else if (msg == 0x0100u && w && !(w->style & 0x0800u)) { // WM_KEYDOWN (VK_DELETE)
+            if (wp == 0x2eu) {
+                size_t len = strlen(w->text);
+                if (len > 0) { w->text[len - 1] = '\0'; w->edit_sel_start = w->edit_sel_end = (uint32_t)(len - 1); }
+                w->needs_paint = true;
+                notify_parent_cmd(p, w, 0x0400u);
+                notify_parent_cmd(p, w, 0x0300u);
+            }
+            res = 0u;
         } else if (msg == 0x0102u && w && !(w->style & 0x0800u)) { // WM_CHAR
             uint32_t ch = wp;
             size_t len = strlen(w->text);
@@ -268,7 +283,22 @@ bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va) {
         } else if (w && msg == 0x018au) res = (wp < w->lb_count) ? (uint32_t)strlen(w->lb_items[wp].text) : 0xffffffffu; // LB_GETTEXTLEN
         else if (w && msg == 0x018bu) res = w->lb_count; // LB_GETCOUNT
         else if (w && msg == 0x018eu) res = (uint32_t)w->lb_topindex; // LB_GETTOPINDEX
-        else if (w && msg == 0x0197u) { w->lb_topindex = (int32_t)wp; res = 0u; } // LB_SETTOPINDEX
+        else if (w && msg == 0x0190u) { // LB_GETSELCOUNT
+            uint32_t cnt = 0;
+            for (uint32_t i = 0; i < w->lb_count; i++) if (w->lb_items[i].selected) cnt++;
+            res = cnt;
+        } else if (w && msg == 0x0191u) { // LB_GETSELITEMS
+            uint32_t max_n = wp, written = 0;
+            if (lp) {
+                for (uint32_t i = 0; i < w->lb_count && written < max_n; i++) {
+                    if (w->lb_items[i].selected) {
+                        mem_wr32(c->mem, lp + written * 4u, i);
+                        written++;
+                    }
+                }
+            }
+            res = written;
+        } else if (w && msg == 0x0197u) { w->lb_topindex = (int32_t)wp; w->needs_paint = true; res = 0u; } // LB_SETTOPINDEX
         else if (w && msg == 0x0198u) { // LB_GETITEMRECT
             if (wp < w->lb_count && lp) {
                 int32_t ih = w->lb_item_height > 0 ? w->lb_item_height : 16;
@@ -305,7 +335,111 @@ bool wa_ui_dispatch_builtin_wndproc(WAProcess* p, uint32_t va) {
                 w->needs_paint = true;
                 notify_parent_cmd(p, w, (msg == 0x0203u) ? 2u : 1u); // LBN_DBLCLK=2, LBN_SELCHANGE=1
             }
+            if (msg == 0x0201u) {
+                p->capture_hwnd = hwnd;
+                w->extra[14] = (uint32_t)(int32_t)cy;
+                w->extra[15] = (uint32_t)w->lb_topindex;
+            }
             update_focus_and_ime(p, hwnd);
+            res = 0u;
+        } else if (w && msg == 0x0200u && p->capture_hwnd == hwnd && (wp & 1u)) { // WM_MOUSEMOVE touch-drag scroll
+            int16_t cy = (int16_t)((lp >> 16) & 0xffffu);
+            int32_t ih = w->lb_item_height > 0 ? w->lb_item_height : 16;
+            int32_t dy = (int32_t)cy - (int32_t)w->extra[14];
+            int32_t vis_rows = w->h > ih ? (w->h / ih) : 1;
+            int32_t max_top = (int32_t)w->lb_count > vis_rows ? (int32_t)w->lb_count - vis_rows : 0;
+            int32_t nt = (int32_t)w->extra[15] - (dy / ih);
+            if (nt < 0) nt = 0;
+            if (nt > max_top) nt = max_top;
+            if (nt != w->lb_topindex) { w->lb_topindex = nt; w->needs_paint = true; }
+            res = 0u;
+        } else if (w && msg == 0x0202u) {
+            if (p->capture_hwnd == hwnd) p->capture_hwnd = 0;
+            res = 0u;
+        } else if (w && msg == 0x020au) { // WM_MOUSEWHEEL
+            int16_t delta = (int16_t)((wp >> 16) & 0xffffu);
+            int32_t ih = w->lb_item_height > 0 ? w->lb_item_height : 16;
+            int32_t vis_rows = w->h > ih ? (w->h / ih) : 1;
+            int32_t max_top = (int32_t)w->lb_count > vis_rows ? (int32_t)w->lb_count - vis_rows : 0;
+            int32_t nt = w->lb_topindex + (delta > 0 ? -3 : 3);
+            if (nt < 0) nt = 0;
+            if (nt > max_top) nt = max_top;
+            w->lb_topindex = nt;
+            w->needs_paint = true;
+            res = 0u;
+        } else res = def_window_proc(p, hwnd, msg, wp, lp);
+    } else if (va == WA_PROC_SCROLLBAR) {
+        if (w && msg == 0x00e0u) { // SBM_SETPOS
+            int32_t old = w->sb_pos;
+            int32_t nv = (int32_t)wp;
+            if (nv < w->sb_min) nv = w->sb_min;
+            if (w->sb_max > w->sb_min && nv > w->sb_max) nv = w->sb_max;
+            w->sb_pos = nv;
+            if (lp) w->needs_paint = true;
+            res = (uint32_t)old;
+        } else if (w && msg == 0x00e1u) { // SBM_GETPOS
+            res = (uint32_t)w->sb_pos;
+        } else if (w && (msg == 0x00e2u || msg == 0x00e6u)) { // SBM_SETRANGE / SBM_SETRANGEREDRAW
+            int32_t old = w->sb_pos;
+            w->sb_min = (int32_t)wp;
+            w->sb_max = (int32_t)lp;
+            if (w->sb_pos < w->sb_min) w->sb_pos = w->sb_min;
+            if (w->sb_pos > w->sb_max) w->sb_pos = w->sb_max;
+            if (msg == 0x00e6u) w->needs_paint = true;
+            res = (uint32_t)old;
+        } else if (w && msg == 0x00e3u) { // SBM_GETRANGE
+            if (wp) mem_wr32(c->mem, wp, (uint32_t)w->sb_min);
+            if (lp) mem_wr32(c->mem, lp, (uint32_t)w->sb_max);
+            res = 0u;
+        } else if (w && msg == 0x00e9u) { // SBM_SETSCROLLINFO
+            if (lp) {
+                uint32_t mask = mem_rd32(c->mem, lp + 4u);
+                if (mask & 1u) { w->sb_min = (int32_t)mem_rd32(c->mem, lp + 8u); w->sb_max = (int32_t)mem_rd32(c->mem, lp + 12u); }
+                if (mask & 2u) w->sb_page = (int32_t)mem_rd32(c->mem, lp + 16u);
+                if (mask & 4u) w->sb_pos = (int32_t)mem_rd32(c->mem, lp + 20u);
+                if (wp) w->needs_paint = true;
+            }
+            res = (uint32_t)w->sb_pos;
+        } else if (w && msg == 0x00eau) { // SBM_GETSCROLLINFO
+            if (lp) {
+                mem_wr32(c->mem, lp + 8u, (uint32_t)w->sb_min);
+                mem_wr32(c->mem, lp + 12u, (uint32_t)w->sb_max);
+                mem_wr32(c->mem, lp + 16u, (uint32_t)w->sb_page);
+                mem_wr32(c->mem, lp + 20u, (uint32_t)w->sb_pos);
+                mem_wr32(c->mem, lp + 24u, (uint32_t)w->sb_pos);
+            }
+            res = 1u;
+        } else if (w && (msg == 0x0201u || (msg == 0x0200u && p->capture_hwnd == hwnd && (wp & 1u)))) {
+            if (msg == 0x0201u) p->capture_hwnd = hwnd;
+            bool vert = (w->style & 1u) != 0 || (w->h > w->w);
+            int32_t coord = vert ? (int16_t)((lp >> 16) & 0xffffu) : (int16_t)(lp & 0xffffu);
+            int32_t span = vert ? (w->h > 1 ? w->h : 1) : (w->w > 1 ? w->w : 1);
+            if (coord < 0) coord = 0;
+            if (coord > span) coord = span;
+            int32_t range = w->sb_max - w->sb_min;
+            int32_t npos = w->sb_min + (range > 0 ? (int32_t)((int64_t)coord * range / span) : 0);
+            w->sb_pos = npos;
+            w->needs_paint = true;
+            if (w->parent) {
+                WAWindow* par = find_win(p, w->parent);
+                if (par) {
+                    uint32_t smsg = vert ? 0x0115u : 0x0114u; // WM_VSCROLL / WM_HSCROLL
+                    uint32_t swp = ((uint32_t)(npos & 0xffff) << 16) | 5u; // SB_THUMBTRACK
+                    wa_call_wndproc(p, par->wndproc, par->hwnd, smsg, swp, w->hwnd);
+                }
+            }
+            res = 0u;
+        } else if (w && msg == 0x0202u) {
+            if (p->capture_hwnd == hwnd) p->capture_hwnd = 0;
+            if (w->parent) {
+                WAWindow* par = find_win(p, w->parent);
+                if (par) {
+                    bool vert = (w->style & 1u) != 0 || (w->h > w->w);
+                    uint32_t smsg = vert ? 0x0115u : 0x0114u;
+                    uint32_t swp = ((uint32_t)(w->sb_pos & 0xffff) << 16) | 4u; // SB_THUMBPOSITION
+                    wa_call_wndproc(p, par->wndproc, par->hwnd, smsg, swp, w->hwnd);
+                }
+            }
             res = 0u;
         } else res = def_window_proc(p, hwnd, msg, wp, lp);
     } else if (va == WA_PROC_DIALOG) {
@@ -368,6 +502,12 @@ void wa_inject_mouse_move(WAProcess* p, int32_t x, int32_t y) {
     wa_post_msg(p, target, 0x0200u, p->mouse_buttons, lp);
 }
 
+bool wa_ui_is_point_in_edit(WAProcess* p, int32_t x, int32_t y) {
+    uint32_t target = hit_test_window(p, x, y);
+    WAWindow* w = find_win(p, target);
+    return w && w->ctrl_kind == WA_CTRL_EDIT && w->visible && w->enabled && !(w->style & 0x0800u);
+}
+
 void wa_inject_mouse_button(WAProcess* p, int button, bool down, int32_t x, int32_t y) {
     p->mouse_x = x; p->mouse_y = y;
     uint32_t mk = (button == 0) ? 1u : 2u; // MK_LBUTTON=1, MK_RBUTTON=2
@@ -375,6 +515,16 @@ void wa_inject_mouse_button(WAProcess* p, int button, bool down, int32_t x, int3
     p->key_state[(button == 0) ? 0x01 : 0x02] = down ? 0x80 : 0x00;
     uint32_t target = hit_test_window(p, x, y);
     if (!target) return;
+    // Blur focused EDIT control and dismiss IME if user taps outside it
+    if (down && button == 0 && p->focus_hwnd && p->focus_hwnd != target) {
+        WAWindow* fw = find_win(p, p->focus_hwnd);
+        if (fw && fw->ctrl_kind == WA_CTRL_EDIT) {
+            WAWindow* tw = find_win(p, target);
+            if (!tw || tw->ctrl_kind != WA_CTRL_EDIT) {
+                update_focus_and_ime(p, target);
+            }
+        }
+    }
     int32_t ox = 0, oy = 0;
     wa_ui_get_window_origin(p, target, &ox, &oy);
     uint32_t lp = ((uint32_t)((y - oy) & 0xffff) << 16) | (uint32_t)((x - ox) & 0xffff);
@@ -400,10 +550,74 @@ void wa_inject_mouse_wheel(WAProcess* p, int32_t delta, int32_t x, int32_t y) {
     wa_post_msg(p, target, 0x020au, wp, lp);
 }
 
+static bool try_dialog_escape_back(WAProcess* p, uint32_t hwnd, bool down) {
+    // Find the active visible frontend dialog (either enclosing hwnd or child of main_hwnd;
+    // never fires during a live match where no frontend dialog is visible).
+    uint32_t cur = hwnd;
+    WAWindow* dw = NULL;
+    for (int depth = 0; depth < 8 && cur; depth++) {
+        WAWindow* w = find_win(p, cur);
+        if (!w) break;
+        if (w->is_dialog && w->visible) { dw = w; break; }
+        cur = w->parent;
+    }
+    if (!dw) {
+        for (int i = WA_MAX_WINDOWS - 1; i >= 0; i--) {
+            if (p->windows[i].used && p->windows[i].is_dialog && p->windows[i].visible) {
+                dw = &p->windows[i];
+                break;
+            }
+        }
+    }
+    if (!dw) return false;
+    // Never auto-click Main Menu's QUIT button (ctrl_id 1753 present = Main Menu)
+    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+        WAWindow* ch = &p->windows[i];
+        if (ch->used && ch->parent == dw->hwnd && ch->visible && ch->ctrl_id == 1753u) return false;
+    }
+    WAWindow* back_btn = NULL;
+    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+        WAWindow* ch = &p->windows[i];
+        if (!ch->used || ch->parent != dw->hwnd || !ch->visible || !ch->enabled) continue;
+        if (ch->ctrl_kind != WA_CTRL_BUTTON) continue;
+        if (ch->ctrl_id == 2u) { back_btn = ch; break; }
+        if (strcasestr(ch->text, "BACK") || strcasestr(ch->text, "CANCEL") ||
+            strcasestr(ch->text, "EXIT") || strcasestr(ch->text, "QUIT")) {
+            back_btn = ch;
+        }
+    }
+    if (back_btn) {
+        int32_t ox = 0, oy = 0;
+        wa_ui_get_window_origin(p, back_btn->hwnd, &ox, &oy);
+        int32_t cx = ox + back_btn->w / 2;
+        int32_t cy = oy + back_btn->h / 2;
+        if (down) wa_inject_mouse_move(p, cx, cy);
+        wa_inject_mouse_button(p, 0, down, cx, cy);
+        return true;
+    }
+    return false;
+}
+
 void wa_inject_key(WAProcess* p, uint32_t vk, bool down) {
     if (vk < 256u) p->key_state[vk] = down ? 0x80 : 0x00;
-    uint32_t target = p->focus_hwnd ? p->focus_hwnd : p->main_hwnd;
+    uint32_t target = 0;
+    if (p->focus_hwnd) {
+        WAWindow* fw = find_win(p, p->focus_hwnd);
+        if (fw && fw->visible) target = p->focus_hwnd;
+    }
+    if (!target) {
+        for (int i = WA_MAX_WINDOWS - 1; i >= 0; i--) {
+            if (p->windows[i].used && p->windows[i].visible && p->windows[i].is_dialog) {
+                target = p->windows[i].hwnd;
+                break;
+            }
+        }
+    }
+    if (!target) target = p->main_hwnd;
     if (!target) return;
+    if (vk == 0x1bu && try_dialog_escape_back(p, target, down)) {
+        return;
+    }
     wa_post_msg(p, target, down ? 0x0100u : 0x0101u, vk, down ? 1u : 0xc0000001u);
 }
 
@@ -623,17 +837,28 @@ static uint32_t format_guest_sprintf(uint8_t* mem, char* out, size_t cap, const 
     return (uint32_t)pos;
 }
 
-static void destroy_window_recursive(WAProcess* p, uint32_t hwnd) {
-    if (!hwnd) return;
-    // Destroy all direct children first
+static void destroy_send_destroy_pass(WAProcess* p, uint32_t hwnd) {
+    WAWindow* w = find_win(p, hwnd);
+    if (!w) return;
+    // Authentic Win32 teardown: parent receives WM_DESTROY BEFORE children!
+    w->visible = false;
+    wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0002u, 0, 0); // WM_DESTROY
     for (int i = 0; i < WA_MAX_WINDOWS; i++) {
         if (p->windows[i].used && p->windows[i].parent == hwnd) {
-            destroy_window_recursive(p, p->windows[i].hwnd);
+            destroy_send_destroy_pass(p, p->windows[i].hwnd);
+        }
+    }
+}
+
+static void destroy_send_ncdestroy_and_free(WAProcess* p, uint32_t hwnd) {
+    // Authentic Win32 teardown: children receive WM_NCDESTROY before parent!
+    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+        if (p->windows[i].used && p->windows[i].parent == hwnd) {
+            destroy_send_ncdestroy_and_free(p, p->windows[i].hwnd);
         }
     }
     WAWindow* w = find_win(p, hwnd);
     if (!w) return;
-    // Cancel any timers attached to this window
     for (int i = 0; i < WA_MAX_TIMERS; i++) {
         if (p->timers[i].active && !p->timers[i].is_mm_timer && p->timers[i].hwnd == hwnd) {
             p->timers[i].active = false;
@@ -648,12 +873,20 @@ static void destroy_window_recursive(WAProcess* p, uint32_t hwnd) {
         }
     }
     if (p->active_hwnd == hwnd) p->active_hwnd = 0;
-    wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0002u, 0, 0); // WM_DESTROY
+    wa_call_wndproc(p, w->wndproc, w->hwnd, 0x0082u, 0, 0); // WM_NCDESTROY
+    w = find_win(p, hwnd);
+    if (!w) return;
     free(w->lb_items);
     w->lb_items = NULL;
     w->lb_count = w->lb_cap = 0;
     w->visible = false;
     w->used = false;
+}
+
+static void destroy_window_recursive(WAProcess* p, uint32_t hwnd) {
+    if (!hwnd || !find_win(p, hwnd)) return;
+    destroy_send_destroy_pass(p, hwnd);
+    destroy_send_ncdestroy_and_free(p, hwnd);
 }
 
 bool wa_user32_call(WAProcess* p, const char* name) {
@@ -1367,7 +1600,29 @@ bool wa_user32_call(WAProcess* p, const char* name) {
         return true;
     }
     if (!strcmp(name, "MapDialogRect")) { wa_ret(c, 2, 1u); return true; }
-    if (!strcmp(name, "IsDialogMessageA")) { wa_ret(c, 2, 0u); return true; }
+    if (!strcmp(name, "IsDialogMessageA")) {
+        uint32_t hdlg = wa_arg(c, 0), lpmsg = wa_arg(c, 1);
+        WAWindow* dw = find_win(p, hdlg);
+        if (dw && dw->visible && lpmsg) {
+            uint32_t m_msg = mem_rd32(c->mem, lpmsg + 4u);
+            uint32_t m_wp = mem_rd32(c->mem, lpmsg + 8u);
+            if (m_msg == 0x0100u && m_wp == 0x1bu) { // WM_KEYDOWN(VK_ESCAPE)
+                wa_call_wndproc(p, dw->wndproc, hdlg, 0x0111u, 2u, 0u); // IDCANCEL
+                wa_ret(c, 2, 1u);
+                return true;
+            }
+            if (m_msg == 0x0100u && m_wp == 0x0du) { // WM_KEYDOWN(VK_RETURN) -> WM_COMMAND(IDOK=1)
+                WAWindow* fw = p->focus_hwnd ? find_win(p, p->focus_hwnd) : NULL;
+                if (!fw || fw->ctrl_kind != WA_CTRL_EDIT) {
+                    wa_call_wndproc(p, dw->wndproc, hdlg, 0x0111u, 1u, 0u);
+                    wa_ret(c, 2, 1u);
+                    return true;
+                }
+            }
+        }
+        wa_ret(c, 2, 0u);
+        return true;
+    }
     if (!strcmp(name, "GetNextDlgTabItem")) { wa_ret(c, 3, wa_arg(c, 1)); return true; }
     if (!strcmp(name, "SendDlgItemMessageA")) {
         uint32_t par = wa_arg(c, 0), id = wa_arg(c, 1), msg = wa_arg(c, 2), wp = wa_arg(c, 3), lp = wa_arg(c, 4);
@@ -1438,6 +1693,80 @@ bool wa_user32_call(WAProcess* p, const char* name) {
     if (!strcmp(name, "WinHelpA")) { wa_ret(c, 4, 1u); return true; }
     if (!strcmp(name, "mouse_event")) { wa_ret(c, 5, 0u); return true; }
     if (!strcmp(name, "SetProcessDPIAware")) { wa_ret(c, 0, 1u); return true; }
+    if (!strcmp(name, "AllowSetForegroundWindow")) { wa_ret(c, 1, 1u); return true; }
+    if (!strcmp(name, "SetLayeredWindowAttributes")) { wa_ret(c, 4, 1u); return true; }
+    if (!strcmp(name, "NotifyWinEvent")) { wa_ret(c, 4, 0u); return true; }
+    if (!strcmp(name, "GetMonitorInfoA")) {
+        uint32_t lpmi = wa_arg(c, 1);
+        if (lpmi) {
+            // MONITORINFO: cbSize(0), rcMonitor(4..16), rcWork(20..32), dwFlags(36)
+            mem_wr32(c->mem, lpmi + 4u, 0u);
+            mem_wr32(c->mem, lpmi + 8u, 0u);
+            mem_wr32(c->mem, lpmi + 12u, 1280u);
+            mem_wr32(c->mem, lpmi + 16u, 720u);
+            mem_wr32(c->mem, lpmi + 20u, 0u);
+            mem_wr32(c->mem, lpmi + 24u, 0u);
+            mem_wr32(c->mem, lpmi + 28u, 1280u);
+            mem_wr32(c->mem, lpmi + 32u, 720u);
+            mem_wr32(c->mem, lpmi + 36u, 1u); // MONITORINFOF_PRIMARY
+        }
+        wa_ret(c, 2, 1u);
+        return true;
+    }
+    if (!strcmp(name, "SetScrollInfo")) {
+        WAWindow* w = find_win(p, wa_arg(c, 0));
+        uint32_t lpsi = wa_arg(c, 2), redraw = wa_arg(c, 3);
+        if (w && lpsi) {
+            uint32_t mask = mem_rd32(c->mem, lpsi + 4u);
+            if (mask & 1u) { w->sb_min = (int32_t)mem_rd32(c->mem, lpsi + 8u); w->sb_max = (int32_t)mem_rd32(c->mem, lpsi + 12u); }
+            if (mask & 2u) w->sb_page = (int32_t)mem_rd32(c->mem, lpsi + 16u);
+            if (mask & 4u) w->sb_pos = (int32_t)mem_rd32(c->mem, lpsi + 20u);
+            if (redraw) w->needs_paint = true;
+        }
+        wa_ret(c, 4, w ? (uint32_t)w->sb_pos : 0u);
+        return true;
+    }
+    if (!strcmp(name, "GetScrollInfo")) {
+        WAWindow* w = find_win(p, wa_arg(c, 0));
+        uint32_t lpsi = wa_arg(c, 2);
+        if (w && lpsi) {
+            mem_wr32(c->mem, lpsi + 8u, (uint32_t)w->sb_min);
+            mem_wr32(c->mem, lpsi + 12u, (uint32_t)w->sb_max);
+            mem_wr32(c->mem, lpsi + 16u, (uint32_t)w->sb_page);
+            mem_wr32(c->mem, lpsi + 20u, (uint32_t)w->sb_pos);
+            mem_wr32(c->mem, lpsi + 24u, (uint32_t)w->sb_pos);
+        }
+        wa_ret(c, 3, w ? 1u : 0u);
+        return true;
+    }
+    if (!strcmp(name, "SetScrollPos")) {
+        WAWindow* w = find_win(p, wa_arg(c, 0));
+        int32_t old = w ? w->sb_pos : 0;
+        if (w) { w->sb_pos = (int32_t)wa_arg(c, 2); if (wa_arg(c, 3)) w->needs_paint = true; }
+        wa_ret(c, 4, (uint32_t)old);
+        return true;
+    }
+    if (!strcmp(name, "GetScrollPos")) {
+        WAWindow* w = find_win(p, wa_arg(c, 0));
+        wa_ret(c, 2, w ? (uint32_t)w->sb_pos : 0u);
+        return true;
+    }
+    if (!strcmp(name, "SetScrollRange")) {
+        WAWindow* w = find_win(p, wa_arg(c, 0));
+        if (w) { w->sb_min = (int32_t)wa_arg(c, 2); w->sb_max = (int32_t)wa_arg(c, 3); if (wa_arg(c, 4)) w->needs_paint = true; }
+        wa_ret(c, 5, 1u);
+        return true;
+    }
+    if (!strcmp(name, "GetScrollRange")) {
+        WAWindow* w = find_win(p, wa_arg(c, 0));
+        uint32_t pmin = wa_arg(c, 2), pmax = wa_arg(c, 3);
+        if (w) {
+            if (pmin) mem_wr32(c->mem, pmin, (uint32_t)w->sb_min);
+            if (pmax) mem_wr32(c->mem, pmax, (uint32_t)w->sb_max);
+        }
+        wa_ret(c, 4, w ? 1u : 0u);
+        return true;
+    }
     if (!strcmp(name, "CreateDialogParamA") || !strcmp(name, "CreateDialogIndirectParamA") || !strcmp(name, "DialogBoxParamA")) {
         bool indirect = !strcmp(name, "CreateDialogIndirectParamA");
         bool modal = !strcmp(name, "DialogBoxParamA");

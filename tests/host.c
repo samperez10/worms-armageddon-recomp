@@ -11,6 +11,8 @@ static unsigned g_idle_ticks = 0;
 static const char* g_dump_ppm = NULL;
 static bool g_playtest = false;
 static bool g_verify_saves = false;
+static bool g_test_quit = false;
+static bool g_modes_smoke = false;
 static const char* g_out_dir = NULL;
 static uint32_t* g_last_frame = NULL;
 static uint32_t g_last_w = 0, g_last_h = 0;
@@ -179,6 +181,68 @@ static void on_idle(WAProcess* p) {
         }
         return;
     }
+    if (g_test_quit) {
+        if (g_idle_ticks == 50) {
+            printf("[WA QuitTest] Clicking (1) QUIT at (494, 447)...\n"); fflush(stdout);
+            wa_inject_mouse_move(p, 494, 447);
+        } else if (g_idle_ticks == 52) {
+            wa_inject_mouse_button(p, 0, true, 494, 447);
+        } else if (g_idle_ticks == 54) {
+            wa_inject_mouse_button(p, 0, false, 494, 447);
+        } else if (g_idle_ticks >= 240) {
+            fprintf(stderr, "[WA QuitTest] FAIL: Game did not exit cleanly after clicking QUIT (ticks=%u, quit_posted=%d)\n",
+                    g_idle_ticks, (int)p->quit_posted);
+            exit(12);
+        }
+        return;
+    }
+    if (g_modes_smoke) {
+        // Smoke-test Single Player, Multiplay, and Options + verify Esc cleanly returns to Main Menu!
+        if (g_idle_ticks == 50) {
+            if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Main Menu not active\n"); exit(20); }
+            printf("[WA ModesSmoke] Entering Single Player (197, 186)...\n"); fflush(stdout);
+            wa_inject_mouse_move(p, 197, 186);
+            wa_inject_mouse_button(p, 0, true, 197, 186);
+        } else if (g_idle_ticks == 52) {
+            wa_inject_mouse_button(p, 0, false, 197, 186);
+        } else if (g_idle_ticks == 85) {
+            if (has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Single Player did not open\n"); exit(21); }
+            wa_inject_key(p, 0x1bu, true);
+        } else if (g_idle_ticks == 87) {
+            wa_inject_key(p, 0x1bu, false);
+        } else if (g_idle_ticks == 120) {
+            if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Single Player to Main Menu!\n"); exit(22); }
+            printf("[WA ModesSmoke] Esc returned to Main Menu! Entering Multiplay (443, 186)...\n"); fflush(stdout);
+            wa_inject_mouse_move(p, 443, 186);
+            wa_inject_mouse_button(p, 0, true, 443, 186);
+        } else if (g_idle_ticks == 122) {
+            wa_inject_mouse_button(p, 0, false, 443, 186);
+        } else if (g_idle_ticks == 160) {
+            if (has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Multiplay did not open\n"); exit(23); }
+            wa_inject_key(p, 0x1bu, true);
+        } else if (g_idle_ticks == 162) {
+            wa_inject_key(p, 0x1bu, false);
+        } else if (g_idle_ticks == 195) {
+            if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Multiplay to Main Menu!\n"); exit(24); }
+            printf("[WA ModesSmoke] Esc returned to Main Menu! Entering Options (443, 342)...\n"); fflush(stdout);
+            wa_inject_mouse_move(p, 443, 342);
+            wa_inject_mouse_button(p, 0, true, 443, 342);
+        } else if (g_idle_ticks == 197) {
+            wa_inject_mouse_button(p, 0, false, 443, 342);
+        } else if (g_idle_ticks == 235) {
+            if (has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Options did not open\n"); exit(25); }
+            wa_inject_key(p, 0x1bu, true);
+        } else if (g_idle_ticks == 237) {
+            wa_inject_key(p, 0x1bu, false);
+        } else if (g_idle_ticks == 270) {
+            if (!has_visible_ctrl(p, 1753u)) { fprintf(stderr, "[WA ModesSmoke] FAIL: Esc did not return from Options to Main Menu!\n"); exit(26); }
+            printf("[WA ModesSmoke] PASS: Navigated Single Player, Multiplay, Options + Esc-back cleanly (presents=%llu)\n",
+                   (unsigned long long)p->present_count);
+            fflush(stdout);
+            longjmp(g_exit_jmp, 1);
+        }
+        return;
+    }
     if (g_verify_saves) {
         if (g_idle_ticks >= 45) {
             longjmp(g_exit_jmp, 1);
@@ -186,16 +250,23 @@ static void on_idle(WAProcess* p) {
         return;
     }
     if (g_idle_ticks >= 90) {
-        printf("[WA Boot] Reached interactive idle loop (ticks=%u, main_hwnd=0x%08x, presents=%llu)\n",
-               g_idle_ticks, p->main_hwnd, (unsigned long long)p->present_count);
+        double rms = g_audio_total_samples ? sqrt(g_audio_sum_sq / (double)g_audio_total_samples) : 0.0;
+        printf("[WA Boot] Reached interactive idle loop (ticks=%u, main_hwnd=0x%08x, presents=%llu, menu_music_nonzero=%llu/%llu, rms=%.4f)\n",
+               g_idle_ticks, p->main_hwnd, (unsigned long long)p->present_count,
+               (unsigned long long)g_audio_nonzero_samples, (unsigned long long)g_audio_total_samples, rms);
+        if (g_audio_nonzero_samples < 10000 || rms < 0.002) {
+            fprintf(stderr, "[WA Boot] FAIL: Main Menu background music (title.wav) did not play automatically!\n");
+            exit(13);
+        }
         longjmp(g_exit_jmp, 1);
     }
 }
 
 int main(int argc, char** argv) {
     if (argc < 3 || (strcmp(argv[1], "--boot") != 0 && strcmp(argv[1], "--display") != 0 &&
-                     strcmp(argv[1], "--playtest") != 0 && strcmp(argv[1], "--verify-saves") != 0)) {
-        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--verify-saves <game_dir> [dump.ppm|out_dir]\n", argv[0]);
+                     strcmp(argv[1], "--playtest") != 0 && strcmp(argv[1], "--verify-saves") != 0 &&
+                     strcmp(argv[1], "--quit") != 0 && strcmp(argv[1], "--modes-smoke") != 0)) {
+        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--verify-saves|--quit|--modes-smoke <game_dir> [dump.ppm|out_dir]\n", argv[0]);
         return 1;
     }
     const char* game_dir = argv[2];
@@ -206,6 +277,12 @@ int main(int argc, char** argv) {
     }
     if (strcmp(argv[1], "--verify-saves") == 0) {
         g_verify_saves = true;
+    }
+    if (strcmp(argv[1], "--quit") == 0) {
+        g_test_quit = true;
+    }
+    if (strcmp(argv[1], "--modes-smoke") == 0) {
+        g_modes_smoke = true;
     }
     const char* save_dir = getenv("WA_SAVE_DIR");
     char tmp_save[256];

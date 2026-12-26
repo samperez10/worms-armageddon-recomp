@@ -784,8 +784,10 @@ bool wa_audio_call(WAProcess* p, const char* dll, const char* name) {
             uint32_t want_fcc = mem_rd32(c->mem, ck_va + 8u);
             long limit = 0x7fffffffL;
             if (par_va) {
+                uint32_t pckid = mem_rd32(c->mem, par_va + 0u);
                 long pd = (long)mem_rd32(c->mem, par_va + 12u);
                 long ps = (long)mem_rd32(c->mem, par_va + 4u);
+                if (pckid == 0x46464952u || pckid == 0x5453494cu) ps -= 4;
                 limit = pd + ps;
             }
             for (;;) {
@@ -795,8 +797,9 @@ bool wa_audio_call(WAProcess* p, const char* dll, const char* name) {
                 if (mmio_read_bytes(mf, hdr, 8) != 8) { wa_ret(c, 4, 265u); return true; }
                 uint32_t ckid = hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
                 uint32_t cksz = hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
-                if (flags & 0x20u) { // MMIO_FINDRIFF
-                    if (ckid == 0x46464952u) { // 'RIFF'
+                if ((flags & 0x20u) || (flags & 0x40u)) { // MMIO_FINDRIFF (0x20) or MMIO_FINDLIST (0x40)
+                    uint32_t want_hdr = (flags & 0x20u) ? 0x46464952u : 0x5453494cu;
+                    if (ckid == want_hdr) {
                         uint8_t fcc_b[4];
                         if (mmio_read_bytes(mf, fcc_b, 4) != 4) { wa_ret(c, 4, 265u); return true; }
                         uint32_t fcc = fcc_b[0] | ((uint32_t)fcc_b[1] << 8) | ((uint32_t)fcc_b[2] << 16) | ((uint32_t)fcc_b[3] << 24);
@@ -814,15 +817,33 @@ bool wa_audio_call(WAProcess* p, const char* dll, const char* name) {
                     if (ckid == want_ckid) {
                         mem_wr32(c->mem, ck_va + 0u, ckid);
                         mem_wr32(c->mem, ck_va + 4u, cksz);
-                        mem_wr32(c->mem, ck_va + 12u, (uint32_t)(pos + 8));
+                        if (ckid == 0x46464952u || ckid == 0x5453494cu) {
+                            uint8_t fcc_b[4];
+                            if (mmio_read_bytes(mf, fcc_b, 4) != 4) { wa_ret(c, 4, 265u); return true; }
+                            uint32_t fcc = fcc_b[0] | ((uint32_t)fcc_b[1] << 8) | ((uint32_t)fcc_b[2] << 16) | ((uint32_t)fcc_b[3] << 24);
+                            mem_wr32(c->mem, ck_va + 8u, fcc);
+                            mem_wr32(c->mem, ck_va + 12u, (uint32_t)(pos + 12));
+                        } else {
+                            mem_wr32(c->mem, ck_va + 12u, (uint32_t)(pos + 8));
+                        }
                         mem_wr32(c->mem, ck_va + 16u, 0u);
                         wa_ret(c, 4, 0u);
                         return true;
                     }
                 } else {
+                    // flags == 0: descend into the next chunk; per Win32 spec, 'RIFF' and 'LIST'
+                    // always consume their 4-byte fccType and report dwDataOffset = pos + 12.
                     mem_wr32(c->mem, ck_va + 0u, ckid);
                     mem_wr32(c->mem, ck_va + 4u, cksz);
-                    mem_wr32(c->mem, ck_va + 12u, (uint32_t)(pos + 8));
+                    if (ckid == 0x46464952u || ckid == 0x5453494cu) {
+                        uint8_t fcc_b[4];
+                        if (mmio_read_bytes(mf, fcc_b, 4) != 4) { wa_ret(c, 4, 265u); return true; }
+                        uint32_t fcc = fcc_b[0] | ((uint32_t)fcc_b[1] << 8) | ((uint32_t)fcc_b[2] << 16) | ((uint32_t)fcc_b[3] << 24);
+                        mem_wr32(c->mem, ck_va + 8u, fcc);
+                        mem_wr32(c->mem, ck_va + 12u, (uint32_t)(pos + 12));
+                    } else {
+                        mem_wr32(c->mem, ck_va + 12u, (uint32_t)(pos + 8));
+                    }
                     mem_wr32(c->mem, ck_va + 16u, 0u);
                     wa_ret(c, 4, 0u);
                     return true;

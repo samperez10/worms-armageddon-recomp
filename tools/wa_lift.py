@@ -16,6 +16,14 @@ from lift import lift_module
 WA_EXE_NAME = "WA.exe"
 WA_EXE_SHA256 = "10d8172b5761bb5a1cb4ec219fdaca5015c0b86b6638c8dbcc8f5d0618c0a8b9"
 WA_NUM_TUS = 16
+# Static C++ atexit() destructor thunks at the tail of .text registered dynamically
+# via onexit() during CRT startup (called on clean Quit / ExitProcess).
+WA_EXTRA_ENTRIES = {
+    0x00618C55,
+    0x00618FA3,
+    0x00619463,
+    0x006194C9,
+}
 
 
 def main() -> None:
@@ -38,7 +46,7 @@ def main() -> None:
         exe,
         "exe",
         args.out / "exe",
-        set(),
+        WA_EXTRA_ENTRIES,
         {},
         WA_NUM_TUS,
         prefix="wa",

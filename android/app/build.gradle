@@ -29,9 +29,9 @@ android {
     }
 
     androidResources {
-        // Keep lossless FLAC & mapped PE image uncompressed for zero-overhead random-access streaming;
-        // BMPs, terrain maps, schemes, and scripts get standard lossless ZIP DEFLATE inside the APK!
-        noCompress += ['flac', 'bin']
+        // Keep lossless FLAC, mapped PE image, and incompressible 52 MB resource.dat uncompressed
+        // for zero-copy mmap O(1) random-access streaming without zlib re-inflation stalls.
+        noCompress += ['flac', 'bin', 'dat']
         ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
     }
 
@@ -51,6 +51,8 @@ android {
 
 dependencies {
     implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+    implementation 'com.github.swordfish90:radialgamepad:2.0.0'
 }
 
 if (System.getenv('ANDROID_KEYSTORE_PATH')) {

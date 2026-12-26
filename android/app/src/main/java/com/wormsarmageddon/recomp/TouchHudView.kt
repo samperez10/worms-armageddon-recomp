@@ -5,8 +5,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -15,13 +18,20 @@ import kotlin.math.hypot
 import kotlin.math.min
 
 /**
- * Multi-touch translucent Worms Armageddon HUD overlay.
- * - Hidden in frontend menus (shows only compact top-right settings button).
- * - Auto-appears during in-game matches with independent multi-touch D-pad,
- *   hold-to-charge FIRE button, JUMP, BACKFLIP, WEAPONS right-click toggle,
- *   WORM switch (Tab), FUSE cycle (1-5), CAM Pan/Tap toggle, and PAUSE (Esc).
- * - Passes through all untouched screen areas directly to the game surface
- *   so weapon panel clicks, teleport, airstrike, and camera pan work naturally.
+ * Clean, modern Worms Armageddon HUD & Main Menu branding overlay:
+ * - Main Menu ONLY:
+ *     1) Borderless drop-shadowed "v3.8.1 · xnote12" embedded directly inside the top-right
+ *        corner of the actual 640x480 Main Menu viewport (matching Diner Dash 1 recomp).
+ *     2) Tilted -5 deg #3DDC84 military stencil ANDROID badge + Bugdroid head beside the logo.
+ * - Live Match ONLY (when hudEnabled == true):
+ *     4 sleek translucent icon-first gunmetal orbs in the bottom-right ergonomic thumb arc:
+ *       - FIRE (crosshair + live sweeping yellow-to-orange charge ring while held!)
+ *       - WEAPONS (military weapon crate icon -> right-click weapon panel)
+ *       - JUMP (upward jump arc icon -> Enter)
+ *       - BACKFLIP (curved loop icon -> Backspace)
+ *     ZERO boxy top HUD pills; left-hand movement uses RadialGamePad; settings live in the
+ *     auto-fading right-edge WaQuickMenuOverlay drawer.
+ * - Passes through all untouched screen areas directly to the game surface.
  */
 class TouchHudView(
     context: Context,
@@ -30,10 +40,7 @@ class TouchHudView(
 
     interface Callbacks {
         fun onKeyState(vk: Int, down: Boolean)
-        fun onTapKey(vk: Int)
         fun onToggleWeaponPanel()
-        fun onToggleCamMode(panMode: Boolean)
-        fun onOpenSettings()
     }
 
     companion object {
@@ -46,6 +53,8 @@ class TouchHudView(
         const val VK_UP = 0x26
         const val VK_RIGHT = 0x27
         const val VK_DOWN = 0x28
+
+        private const val CHARGE_FULL_MS = 1600f
     }
 
     var inMatch: Boolean = false
@@ -65,11 +74,19 @@ class TouchHudView(
             }
         }
 
-    var versionCredit: String = "v3.8.1 · xnote12"
+    var hudEnabled: Boolean = true
+        set(value) {
+            if (field != value) {
+                field = value
+                if (!value) releaseAllHeldKeys()
+                invalidate()
+            }
+        }
 
     private val logoRect = RectF()
+    private val vpRect = RectF()
     private val stampRect = RectF()
-    private val creditRect = RectF()
+    private val arcRect = RectF()
 
     fun updateLogoRect(left: Float, top: Float, right: Float, bottom: Float) {
         if (abs(logoRect.left - left) > 0.5f || abs(logoRect.top - top) > 0.5f ||
@@ -80,107 +97,67 @@ class TouchHudView(
         }
     }
 
-    var hudEnabled: Boolean = true
-        set(value) {
-            if (field != value) {
-                field = value
-                if (!value) releaseAllHeldKeys()
-                invalidate()
-            }
-        }
-
-    var hudAlpha: Float = 0.72f
-        set(value) {
-            field = value.coerceIn(0.30f, 0.95f)
+    fun updateViewportRect(left: Float, top: Float, right: Float, bottom: Float) {
+        if (abs(vpRect.left - left) > 0.5f || abs(vpRect.top - top) > 0.5f ||
+            abs(vpRect.right - right) > 0.5f || abs(vpRect.bottom - bottom) > 0.5f
+        ) {
+            vpRect.set(left, top, right, bottom)
             invalidate()
         }
-
-    var camPanMode: Boolean = false
-        set(value) {
-            field = value
-            invalidate()
-        }
-
-    private var currentFuse = 3
+    }
 
     private val density = resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
 
-    private data class CircleBtn(
-        val id: String,
-        val label: String,
+    private enum class OrbKind { FIRE, WEAPONS, JUMP, BACKFLIP }
+
+    private data class ActionOrb(
+        val kind: OrbKind,
         val vk: Int,
-        val isAccent: Boolean = false,
-        val isHold: Boolean = true,
+        val isHold: Boolean,
         var cx: Float = 0f,
         var cy: Float = 0f,
         var r: Float = 0f,
-        var pointerId: Int = MotionEvent.INVALID_POINTER_ID
+        var pointerId: Int = MotionEvent.INVALID_POINTER_ID,
+        var pressStartMs: Long = 0L
     )
 
-    private data class PillBtn(
-        val id: String,
-        var label: String,
-        val rect: RectF = RectF(),
-        var pointerId: Int = MotionEvent.INVALID_POINTER_ID
-    )
+    private val btnFire = ActionOrb(OrbKind.FIRE, VK_SPACE, isHold = true)
+    private val btnWeapons = ActionOrb(OrbKind.WEAPONS, 0, isHold = false)
+    private val btnJump = ActionOrb(OrbKind.JUMP, VK_RETURN, isHold = true)
+    private val btnFlip = ActionOrb(OrbKind.BACKFLIP, VK_BACK, isHold = true)
+    private val orbs = listOf(btnFire, btnWeapons, btnJump, btnFlip)
 
-    // Left D-pad geometry & active state
-    private var dpadCx = 0f
-    private var dpadCy = 0f
-    private var dpadR = 0f
-    private var dpadPointerId = MotionEvent.INVALID_POINTER_ID
-    private var activeDpadVk = 0
-
-    // Right action cluster
-    private val btnFire = CircleBtn("fire", "FIRE", VK_SPACE, isAccent = true, isHold = true)
-    private val btnWeapons = CircleBtn("wpn", "WPN", 0, isAccent = false, isHold = false)
-    private val btnJump = CircleBtn("jump", "JUMP", VK_RETURN, isAccent = false, isHold = true)
-    private val btnFlip = CircleBtn("flip", "FLIP", VK_BACK, isAccent = false, isHold = true)
-    private val actionButtons = listOf(btnFire, btnWeapons, btnJump, btnFlip)
-
-    // Top bar pills
-    private val pillWorm = PillBtn("worm", "WORM")
-    private val pillFuse = PillBtn("fuse", "FUSE 3s")
-    private val pillCam = PillBtn("cam", "TAP")
-    private val pillPause = PillBtn("pause", "MENU")
-    private val pillSettings = PillBtn("settings", "SET")
-    private val matchPills = listOf(pillWorm, pillFuse, pillCam, pillPause, pillSettings)
-
-    // Paints
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dp(1.5f)
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
-    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textAlign = Paint.Align.CENTER
+    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
-    private val arrowPath = Path()
+    private val iconPath = Path()
 
     private fun layoutControls(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
         val wf = w.toFloat()
         val hf = h.toFloat()
-        val safeSide = dp(20f)
-        val safeTop = dp(12f)
-        val safeBottom = dp(18f)
+        val safeRight = dp(26f)
+        val safeBottom = dp(20f)
 
-        // Left D-pad
-        dpadR = min(dp(80f), hf * 0.22f)
-        dpadCx = safeSide + dpadR + dp(4f)
-        dpadCy = hf - safeBottom - dpadR
-
-        // Right cluster (ergonomic thumb arc)
         val fireR = min(dp(38f), hf * 0.105f)
         val secR = fireR * 0.78f
         val smallR = fireR * 0.70f
 
         btnFire.r = fireR
-        btnFire.cx = wf - safeSide - fireR - dp(6f)
-        btnFire.cy = hf - safeBottom - fireR - dp(6f)
+        btnFire.cx = wf - safeRight - fireR
+        btnFire.cy = hf - safeBottom - fireR
 
         btnWeapons.r = secR
         btnWeapons.cx = btnFire.cx - fireR - secR - dp(12f)
@@ -191,28 +168,8 @@ class TouchHudView(
         btnJump.cy = btnFire.cy - fireR - secR - dp(14f)
 
         btnFlip.r = smallR
-        btnFlip.cx = btnWeapons.cx - dp(4f)
+        btnFlip.cx = btnWeapons.cx - dp(2f)
         btnFlip.cy = btnJump.cy + dp(14f)
-
-        // Top utility strip
-        val pillH = dp(38f)
-        val gap = dp(8f)
-        val setW = dp(52f)
-        pillSettings.rect.set(wf - safeSide - setW, safeTop, wf - safeSide, safeTop + pillH)
-
-        val pW = dp(64f)
-        val fW = dp(76f)
-        val cW = dp(60f)
-        val wW = dp(66f)
-        val totalCenterW = wW + fW + cW + pW + gap * 3f
-        var x = (wf - totalCenterW) * 0.5f
-        if (x + totalCenterW > pillSettings.rect.left - dp(10f)) {
-            x = pillSettings.rect.left - dp(10f) - totalCenterW
-        }
-        pillWorm.rect.set(x, safeTop, x + wW, safeTop + pillH); x += wW + gap
-        pillFuse.rect.set(x, safeTop, x + fW, safeTop + pillH); x += fW + gap
-        pillCam.rect.set(x, safeTop, x + cW, safeTop + pillH); x += cW + gap
-        pillPause.rect.set(x, safeTop, x + pW, safeTop + pillH)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -220,129 +177,102 @@ class TouchHudView(
         layoutControls(w, h)
     }
 
-    private fun a(baseAlpha: Int): Int = (baseAlpha * hudAlpha).toInt().coerceIn(0, 255)
-
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val showFull = inMatch && hudEnabled
-
-        // Always draw compact top-right settings pill (subtle in menus)
-        drawPill(canvas, pillSettings, active = false, menuMode = !showFull)
 
         if (!inMatch && onMainMenu) {
-            drawMainMenuVersionCredit(canvas)
+            drawEmbeddedMainMenuCredit(canvas)
             if (!logoRect.isEmpty) {
                 drawAndroidLogoStamp(canvas)
             }
         }
 
-        if (!showFull) return
+        if (!inMatch || !hudEnabled) return
 
-        pillCam.label = if (camPanMode) "PAN" else "TAP"
-        pillFuse.label = "FUSE ${currentFuse}s"
-        drawPill(canvas, pillWorm, active = false, menuMode = false)
-        drawPill(canvas, pillFuse, active = false, menuMode = false)
-        drawPill(canvas, pillCam, active = camPanMode, menuMode = false)
-        drawPill(canvas, pillPause, active = false, menuMode = false)
-
-        drawDpad(canvas)
-        for (btn in actionButtons) drawCircleButton(canvas, btn)
+        var animateFireCharge = false
+        for (orb in orbs) {
+            drawOrb(canvas, orb)
+            if (orb.kind == OrbKind.FIRE && orb.pointerId != MotionEvent.INVALID_POINTER_ID) {
+                animateFireCharge = true
+            }
+        }
+        if (animateFireCharge) {
+            postInvalidateOnAnimation()
+        }
     }
 
-    private fun drawPill(canvas: Canvas, pill: PillBtn, active: Boolean, menuMode: Boolean) {
-        val pressed = pill.pointerId != MotionEvent.INVALID_POINTER_ID
-        val radius = dp(19f)
-        val alphaMul = if (menuMode) 0.55f else 1.0f
+    /**
+     * Borderless, crisp drop-shadowed "v3.8.1 · xnote12" embedded directly inside the top-right
+     * corner of the actual 640x480 Main Menu game screen viewport (matching Diner Dash 1 recomp).
+     */
+    private fun drawEmbeddedMainMenuCredit(canvas: Canvas) {
+        val rightEdge = if (!vpRect.isEmpty) vpRect.right else width.toFloat()
+        val topEdge = if (!vpRect.isEmpty) vpRect.top else 0f
+        if (rightEdge <= 0f) return
 
-        canvas.save()
-        if (pressed) {
-            canvas.scale(0.96f, 0.96f, pill.rect.centerX(), pill.rect.centerY())
-        }
-        fillPaint.color = when {
-            pressed -> Color.argb((210 * hudAlpha * alphaMul).toInt(), 255, 196, 0)
-            active -> Color.argb((190 * hudAlpha * alphaMul).toInt(), 46, 125, 50)
-            else -> Color.argb((155 * hudAlpha * alphaMul).toInt(), 17, 21, 30)
-        }
-        canvas.drawRoundRect(pill.rect, radius, radius, fillPaint)
-
-        strokePaint.color = when {
-            active -> Color.argb((230 * hudAlpha * alphaMul).toInt(), 129, 199, 132)
-            else -> Color.argb((160 * hudAlpha * alphaMul).toInt(), 255, 255, 255)
-        }
-        canvas.drawRoundRect(pill.rect, radius, radius, strokePaint)
-
-        labelPaint.textSize = dp(11.5f)
-        labelPaint.color = if (pressed) Color.BLACK else Color.argb((240 * alphaMul).toInt(), 255, 255, 255)
-        val ty = pill.rect.centerY() - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
-        canvas.drawText(pill.label, pill.rect.centerX(), ty, labelPaint)
-        canvas.restore()
-    }
-
-    private fun drawMainMenuVersionCredit(canvas: Canvas) {
-        if (pillSettings.rect.isEmpty) return
         val verText = "v3.8.1"
         val dotText = " · "
         val authorText = "xnote12"
 
-        labelPaint.textSize = dp(11.5f)
-        labelPaint.fontFeatureSettings = "tnum"
-        val verW = labelPaint.measureText(verText)
-        val dotW = labelPaint.measureText(dotText)
-        val authW = labelPaint.measureText(authorText)
-        val padH = dp(12f)
-        val totalW = verW + dotW + authW + padH * 2f
-        val gap = dp(8f)
+        textPaint.textSize = dp(12f)
+        textPaint.letterSpacing = 0.02f
+        textPaint.fontFeatureSettings = "tnum"
+        textPaint.textAlign = Paint.Align.LEFT
 
-        creditRect.set(
-            pillSettings.rect.left - gap - totalW,
-            pillSettings.rect.top,
-            pillSettings.rect.left - gap,
-            pillSettings.rect.bottom
-        )
-        val radius = creditRect.height() * 0.5f
+        val verW = textPaint.measureText(verText)
+        val dotW = textPaint.measureText(dotText)
+        val authW = textPaint.measureText(authorText)
+        val totalW = verW + dotW + authW
 
-        fillPaint.color = Color.argb(145, 13, 17, 25)
-        canvas.drawRoundRect(creditRect, radius, radius, fillPaint)
-        strokePaint.strokeWidth = dp(1.1f)
-        strokePaint.color = Color.argb(115, 255, 255, 255)
-        canvas.drawRoundRect(creditRect, radius, radius, strokePaint)
-        strokePaint.strokeWidth = dp(1.5f)
+        val x0 = rightEdge - dp(12f) - totalW
+        val baseline = topEdge + dp(10f) - textPaint.ascent()
 
-        val ty = creditRect.centerY() - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
-        var x = creditRect.left + padH
-        labelPaint.textAlign = Paint.Align.LEFT
+        // Crisp 1dp drop shadow for effortless legibility over the Worms menu backdrop
+        val shDx = dp(1.2f)
+        val shDy = dp(1.4f)
+        textPaint.color = Color.argb(215, 0, 0, 0)
+        canvas.drawText(verText + dotText + authorText, x0 + shDx, baseline + shDy, textPaint)
 
-        labelPaint.color = Color.argb(235, 240, 244, 248)
-        canvas.drawText(verText, x, ty, labelPaint)
+        var x = x0
+        textPaint.color = Color.argb(242, 240, 244, 248)
+        canvas.drawText(verText, x, baseline, textPaint)
         x += verW
 
-        labelPaint.color = Color.argb(180, 61, 220, 132)
-        canvas.drawText(dotText, x, ty, labelPaint)
+        textPaint.color = Color.argb(235, 61, 220, 132) // #3DDC84 Android green dot
+        canvas.drawText(dotText, x, baseline, textPaint)
         x += dotW
 
-        labelPaint.color = Color.argb(225, 255, 235, 59)
-        canvas.drawText(authorText, x, ty, labelPaint)
+        textPaint.color = Color.argb(242, 255, 214, 0) // #FFD600 Worms radiation yellow
+        canvas.drawText(authorText, x, baseline, textPaint)
 
-        labelPaint.textAlign = Paint.Align.CENTER
-        labelPaint.fontFeatureSettings = null
+        textPaint.letterSpacing = 0f
+        textPaint.fontFeatureSettings = null
     }
 
+    /**
+     * Tilted -5 degree military stencil ANDROID badge + vector Bugdroid head on the Main Menu logo.
+     * Nudged slightly right so it cleanly clears the "S" in WORMS.
+     */
     private fun drawAndroidLogoStamp(canvas: Canvas) {
         val lh = logoRect.height().coerceAtLeast(dp(44f))
-        val badgeH = (lh * 0.255f).coerceIn(dp(18f), dp(30f))
-        val padX = badgeH * 0.36f
-        val bugSize = badgeH * 0.58f
-        val iconGap = badgeH * 0.22f
+        val badgeH = (lh * 0.25f).coerceIn(dp(18f), dp(29f))
+        val padX = badgeH * 0.34f
+        val bugSize = badgeH * 0.56f
+        val iconGap = badgeH * 0.20f
 
-        labelPaint.textSize = badgeH * 0.56f
-        labelPaint.letterSpacing = 0.08f
-        val textW = labelPaint.measureText("ANDROID")
+        textPaint.textSize = badgeH * 0.54f
+        textPaint.letterSpacing = 0.08f
+        textPaint.textAlign = Paint.Align.LEFT
+        val textW = textPaint.measureText("ANDROID")
         val badgeW = padX + bugSize + iconGap + textW + padX
 
-        // Tucked neatly into the open upper-right shoulder right beside the red WORMS bar
-        // and directly above the right end of ARMAGEDDON, matching the -5 degree stencil tilt!
-        val cx = logoRect.right - badgeW * 0.46f
-        val cy = logoRect.top + lh * 0.29f
+        // Nudged cleanly right past the red WORMS bar so it never clips the "S"
+        var cx = logoRect.right - badgeW * 0.14f
+        val maxRight = (if (!vpRect.isEmpty) vpRect.right else width.toFloat()) - dp(8f)
+        if (cx + badgeW * 0.5f > maxRight) {
+            cx = maxRight - badgeW * 0.5f
+        }
+        val cy = logoRect.top + lh * 0.27f
 
         canvas.save()
         canvas.rotate(-5.0f, cx, cy)
@@ -350,7 +280,8 @@ class TouchHudView(
         stampRect.set(cx - badgeW * 0.5f, cy - badgeH * 0.5f, cx + badgeW * 0.5f, cy + badgeH * 0.5f)
         val r = badgeH * 0.20f
 
-        // Crisp drop shadow
+        // Drop shadow
+        fillPaint.shader = null
         fillPaint.color = Color.argb(185, 0, 0, 0)
         canvas.drawRoundRect(
             stampRect.left + dp(1.5f), stampRect.top + dp(2f),
@@ -358,17 +289,16 @@ class TouchHudView(
             r, r, fillPaint
         )
 
-        // Outer jet-black military stencil border + vibrant Android green plate
+        // Outer jet-black stencil outline + #3DDC84 Android green plate
         fillPaint.color = Color.rgb(10, 14, 18)
         canvas.drawRoundRect(
             stampRect.left - dp(1.8f), stampRect.top - dp(1.8f),
             stampRect.right + dp(1.8f), stampRect.bottom + dp(1.8f),
             r + dp(1.2f), r + dp(1.2f), fillPaint
         )
-        fillPaint.color = Color.rgb(61, 220, 132) // #3DDC84 Android green
+        fillPaint.color = Color.rgb(61, 220, 132)
         canvas.drawRoundRect(stampRect, r, r, fillPaint)
 
-        // Subtle dark inner stencil frame
         val inset = dp(1.8f)
         strokePaint.strokeWidth = dp(1.0f)
         strokePaint.color = Color.argb(190, 10, 18, 14)
@@ -379,266 +309,219 @@ class TouchHudView(
             (r - inset * 0.5f).coerceAtLeast(dp(1f)),
             strokePaint
         )
-        strokePaint.strokeWidth = dp(1.5f)
 
-        // Custom vector Android Bugdroid head (crisp at any DPI)
+        // Vector Android Bugdroid head
         val bx = stampRect.left + padX + bugSize * 0.5f
         val by = stampRect.centerY() + bugSize * 0.24f
         val br = bugSize * 0.44f
 
-        // Antennae
         strokePaint.color = Color.rgb(11, 16, 14)
         strokePaint.strokeWidth = (bugSize * 0.11f).coerceAtLeast(dp(1.0f))
-        strokePaint.strokeCap = Paint.Cap.ROUND
         canvas.drawLine(bx - br * 0.46f, by - br * 0.78f, bx - br * 0.78f, by - br * 1.26f, strokePaint)
         canvas.drawLine(bx + br * 0.46f, by - br * 0.78f, bx + br * 0.78f, by - br * 1.26f, strokePaint)
-        strokePaint.strokeCap = Paint.Cap.BUTT
-        strokePaint.strokeWidth = dp(1.5f)
 
-        // Dome
         fillPaint.color = Color.rgb(11, 16, 14)
         canvas.drawArc(bx - br, by - br, bx + br, by + br, 180f, 180f, true, fillPaint)
 
-        // Eyes (cut out in Android green)
         fillPaint.color = Color.rgb(61, 220, 132)
-        val eyeR = (br * 0.16f).coerceAtLeast(dp(0.9f))
-        canvas.drawCircle(bx - br * 0.40f, by - br * 0.36f, eyeR, fillPaint)
-        canvas.drawCircle(bx + br * 0.40f, by - br * 0.36f, eyeR, fillPaint)
+        val eyeR = (br * 0.14f).coerceAtLeast(dp(0.9f))
+        canvas.drawCircle(bx - br * 0.38f, by - br * 0.34f, eyeR, fillPaint)
+        canvas.drawCircle(bx + br * 0.38f, by - br * 0.34f, eyeR, fillPaint)
 
-        // Bold stencil "ANDROID" lettering
-        labelPaint.color = Color.rgb(11, 16, 14)
-        labelPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = Color.rgb(11, 16, 14)
         val tx = stampRect.left + padX + bugSize + iconGap
-        val ty = stampRect.centerY() - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
-        canvas.drawText("ANDROID", tx, ty, labelPaint)
+        val ty = stampRect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
+        canvas.drawText("ANDROID", tx, ty, textPaint)
 
-        labelPaint.textAlign = Paint.Align.CENTER
-        labelPaint.letterSpacing = 0f
+        textPaint.letterSpacing = 0f
         canvas.restore()
     }
 
-    private fun drawDpad(canvas: Canvas) {
-        fillPaint.color = Color.argb(a(125), 14, 18, 26)
-        canvas.drawCircle(dpadCx, dpadCy, dpadR, fillPaint)
-        strokePaint.color = Color.argb(a(150), 255, 255, 255)
-        canvas.drawCircle(dpadCx, dpadCy, dpadR, strokePaint)
+    private fun drawOrb(canvas: Canvas, orb: ActionOrb) {
+        val pressed = orb.pointerId != MotionEvent.INVALID_POINTER_ID
+        val isFire = orb.kind == OrbKind.FIRE
 
-        strokePaint.color = Color.argb(a(70), 255, 255, 255)
-        canvas.drawCircle(dpadCx, dpadCy, dpadR * 0.28f, strokePaint)
-
-        val off = dpadR * 0.62f
-        val tri = dpadR * 0.22f
-        drawDirArrow(canvas, dpadCx - off, dpadCy, -1f, 0f, tri, activeDpadVk == VK_LEFT)
-        drawDirArrow(canvas, dpadCx + off, dpadCy, 1f, 0f, tri, activeDpadVk == VK_RIGHT)
-        drawDirArrow(canvas, dpadCx, dpadCy - off, 0f, -1f, tri, activeDpadVk == VK_UP)
-        drawDirArrow(canvas, dpadCx, dpadCy + off, 0f, 1f, tri, activeDpadVk == VK_DOWN)
-
-        labelPaint.textSize = dp(8.5f)
-        labelPaint.color = Color.argb(a(180), 220, 226, 236)
-        canvas.drawText("AIM", dpadCx, dpadCy - dpadR * 0.30f, labelPaint)
-    }
-
-    private fun drawDirArrow(canvas: Canvas, cx: Float, cy: Float, dx: Float, dy: Float, sz: Float, active: Boolean) {
-        if (active) {
-            fillPaint.color = Color.argb(a(225), 255, 214, 0)
-            canvas.drawCircle(cx, cy, sz * 1.45f, fillPaint)
-        }
-        arrowPath.reset()
-        val px = -dy
-        val py = dx
-        arrowPath.moveTo(cx + dx * sz, cy + dy * sz)
-        arrowPath.lineTo(cx - dx * sz * 0.7f + px * sz * 0.85f, cy - dy * sz * 0.7f + py * sz * 0.85f)
-        arrowPath.lineTo(cx - dx * sz * 0.7f - px * sz * 0.85f, cy - dy * sz * 0.7f - py * sz * 0.85f)
-        arrowPath.close()
-        fillPaint.color = if (active) Color.argb(245, 16, 18, 22) else Color.argb(a(230), 255, 255, 255)
-        canvas.drawPath(arrowPath, fillPaint)
-    }
-
-    private fun drawCircleButton(canvas: Canvas, btn: CircleBtn) {
-        val pressed = btn.pointerId != MotionEvent.INVALID_POINTER_ID
         canvas.save()
         if (pressed) {
-            canvas.scale(0.96f, 0.96f, btn.cx, btn.cy)
+            canvas.scale(0.94f, 0.94f, orb.cx, orb.cy)
         }
-        fillPaint.color = when {
-            btn.isAccent && pressed -> Color.argb(a(245), 255, 112, 67)
-            btn.isAccent -> Color.argb(a(195), 216, 67, 21)
-            pressed -> Color.argb(a(220), 255, 214, 0)
-            else -> Color.argb(a(145), 17, 21, 30)
-        }
-        canvas.drawCircle(btn.cx, btn.cy, btn.r, fillPaint)
 
+        // Soft drop shadow
+        fillPaint.shader = null
+        fillPaint.color = Color.argb(120, 0, 0, 0)
+        canvas.drawCircle(orb.cx, orb.cy + dp(2.5f), orb.r, fillPaint)
+
+        // Tactile radial gunmetal-to-accent surface
+        val innerColor = when {
+            isFire && pressed -> Color.argb(235, 255, 132, 0)
+            isFire -> Color.argb(205, 198, 42, 32)
+            pressed -> Color.argb(225, 255, 214, 0)
+            else -> Color.argb(190, 34, 42, 54)
+        }
+        val outerColor = when {
+            isFire && pressed -> Color.argb(235, 215, 38, 22)
+            isFire -> Color.argb(195, 112, 20, 18)
+            pressed -> Color.argb(215, 210, 152, 0)
+            else -> Color.argb(175, 17, 22, 30)
+        }
+        fillPaint.shader = RadialGradient(
+            orb.cx - orb.r * 0.25f, orb.cy - orb.r * 0.3f, orb.r * 1.25f,
+            innerColor, outerColor, Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(orb.cx, orb.cy, orb.r, fillPaint)
+        fillPaint.shader = null
+
+        // Outer metallic rim
+        strokePaint.strokeWidth = dp(if (isFire) 2.0f else 1.5f)
         strokePaint.color = when {
-            btn.isAccent -> Color.argb(a(235), 255, 204, 188)
-            pressed -> Color.argb(245, 255, 241, 118)
-            else -> Color.argb(a(175), 255, 255, 255)
+            pressed -> Color.argb(245, 255, 238, 128)
+            isFire -> Color.argb(220, 255, 170, 90)
+            else -> Color.argb(150, 230, 240, 255)
         }
-        canvas.drawCircle(btn.cx, btn.cy, btn.r, strokePaint)
+        canvas.drawCircle(orb.cx, orb.cy, orb.r - dp(0.75f), strokePaint)
 
-        labelPaint.textSize = if (btn.isAccent) dp(14f) else dp(11.5f)
-        labelPaint.color = if (!btn.isAccent && pressed) Color.BLACK else Color.WHITE
-        val ty = btn.cy - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
-        canvas.drawText(btn.label, btn.cx, ty, labelPaint)
+        // Live radial power charge ring around FIRE while charging a shot!
+        if (isFire && pressed) {
+            val elapsed = (SystemClock.uptimeMillis() - orb.pressStartMs).coerceAtLeast(0L)
+            val frac = (elapsed / CHARGE_FULL_MS).coerceIn(0.05f, 1.0f)
+            val ringR = orb.r + dp(3.5f)
+            arcRect.set(orb.cx - ringR, orb.cy - ringR, orb.cx + ringR, orb.cy + ringR)
+            strokePaint.strokeWidth = dp(3.5f)
+            strokePaint.color = Color.argb(245, 255, (235 - 145 * frac).toInt().coerceIn(60, 235), 24)
+            canvas.drawArc(arcRect, -90f, 360f * frac, false, strokePaint)
+        }
+
+        // Crisp vector icon inside each orb
+        val fg = if (pressed && !isFire) Color.rgb(17, 21, 26) else Color.argb(245, 248, 250, 252)
+        iconPaint.color = fg
+        iconPaint.strokeWidth = dp(2.1f)
+
+        when (orb.kind) {
+            OrbKind.FIRE -> drawFireIcon(canvas, orb.cx, orb.cy, orb.r * 0.44f, fg)
+            OrbKind.WEAPONS -> drawWeaponsCrateIcon(canvas, orb.cx, orb.cy, orb.r * 0.44f, fg, pressed)
+            OrbKind.JUMP -> drawJumpIcon(canvas, orb.cx, orb.cy, orb.r * 0.44f)
+            OrbKind.BACKFLIP -> drawBackflipIcon(canvas, orb.cx, orb.cy, orb.r * 0.44f)
+        }
+
         canvas.restore()
     }
 
-    private fun resolveDpadKey(x: Float, y: Float): Int {
-        val dx = x - dpadCx
-        val dy = y - dpadCy
-        val dist = hypot(dx, dy)
-        if (dist < dpadR * 0.18f) return 0
-        return if (abs(dx) > abs(dy)) {
-            if (dx < 0f) VK_LEFT else VK_RIGHT
-        } else {
-            if (dy < 0f) VK_UP else VK_DOWN
-        }
+    private fun drawFireIcon(canvas: Canvas, cx: Float, cy: Float, s: Float, fg: Int) {
+        // Tactical crosshair reticle
+        canvas.drawCircle(cx, cy, s * 0.68f, iconPaint)
+        val inner = s * 0.34f
+        val outer = s * 1.02f
+        canvas.drawLine(cx - outer, cy, cx - inner, cy, iconPaint)
+        canvas.drawLine(cx + inner, cy, cx + outer, cy, iconPaint)
+        canvas.drawLine(cx, cy - outer, cx, cy - inner, iconPaint)
+        canvas.drawLine(cx, cy + inner, cx, cy + outer, iconPaint)
+        fillPaint.color = fg
+        canvas.drawCircle(cx, cy, dp(2.2f), fillPaint)
     }
 
-    private fun setDpadKey(newVk: Int) {
-        if (activeDpadVk == newVk) return
-        if (activeDpadVk != 0) cb.onKeyState(activeDpadVk, false)
-        activeDpadVk = newVk
-        if (activeDpadVk != 0) cb.onKeyState(activeDpadVk, true)
+    private fun drawWeaponsCrateIcon(canvas: Canvas, cx: Float, cy: Float, s: Float, fg: Int, pressed: Boolean) {
+        // Stylized military ammo/weapon crate with diagonal cross-brace
+        val half = s * 0.78f
+        arcRect.set(cx - half, cy - half, cx + half, cy + half)
+        canvas.drawRoundRect(arcRect, dp(3f), dp(3f), iconPaint)
+        iconPaint.strokeWidth = dp(1.7f)
+        canvas.drawLine(cx - half, cy - half * 0.32f, cx + half, cy - half * 0.32f, iconPaint)
+        canvas.drawLine(cx - half * 0.45f, cy + half * 0.52f, cx + half * 0.45f, cy - half * 0.08f, iconPaint)
+        fillPaint.color = if (pressed) Color.rgb(17, 21, 26) else Color.rgb(255, 214, 0)
+        canvas.drawCircle(cx, cy - half * 0.66f, dp(1.8f), fillPaint)
     }
 
-    fun releaseAllHeldKeys() {
-        setDpadKey(0)
-        dpadPointerId = MotionEvent.INVALID_POINTER_ID
-        for (btn in actionButtons) {
-            if (btn.pointerId != MotionEvent.INVALID_POINTER_ID) {
-                if (btn.isHold && btn.vk != 0) cb.onKeyState(btn.vk, false)
-                btn.pointerId = MotionEvent.INVALID_POINTER_ID
-            }
-        }
-        for (p in matchPills) p.pointerId = MotionEvent.INVALID_POINTER_ID
+    private fun drawJumpIcon(canvas: Canvas, cx: Float, cy: Float, s: Float) {
+        // Forward-upward jump arc + crisp arrowhead
+        iconPath.reset()
+        iconPath.moveTo(cx - s * 0.68f, cy + s * 0.52f)
+        iconPath.quadTo(cx - s * 0.15f, cy - s * 0.78f, cx + s * 0.56f, cy - s * 0.25f)
+        canvas.drawPath(iconPath, iconPaint)
+
+        // Arrowhead at top-right of arc
+        iconPath.reset()
+        iconPath.moveTo(cx + s * 0.14f, cy - s * 0.52f)
+        iconPath.lineTo(cx + s * 0.62f, cy - s * 0.22f)
+        iconPath.lineTo(cx + s * 0.24f, cy + s * 0.14f)
+        canvas.drawPath(iconPath, iconPaint)
     }
 
-    private fun hitPill(pill: PillBtn, x: Float, y: Float): Boolean {
-        val pad = dp(6f)
-        return x >= pill.rect.left - pad && x <= pill.rect.right + pad &&
-            y >= pill.rect.top - pad && y <= pill.rect.bottom + pad
+    private fun drawBackflipIcon(canvas: Canvas, cx: Float, cy: Float, s: Float) {
+        // Curved counter-clockwise backflip loop + arrowhead
+        arcRect.set(cx - s * 0.64f, cy - s * 0.62f, cx + s * 0.64f, cy + s * 0.66f)
+        canvas.drawArc(arcRect, -20f, -250f, false, iconPaint)
+
+        val ax = cx - s * 0.62f
+        val ay = cy - s * 0.06f
+        iconPath.reset()
+        iconPath.moveTo(ax - s * 0.28f, ay - s * 0.26f)
+        iconPath.lineTo(ax, ay + s * 0.18f)
+        iconPath.lineTo(ax + s * 0.34f, ay - s * 0.12f)
+        canvas.drawPath(iconPath, iconPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val showFull = inMatch && hudEnabled
+        if (!inMatch || !hudEnabled) return false
         val action = event.actionMasked
         val idx = event.actionIndex
         val pid = event.getPointerId(idx)
-        val x = event.getX(idx)
-        val y = event.getY(idx)
 
         when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                if (hitPill(pillSettings, x, y)) {
-                    pillSettings.pointerId = pid
-                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    invalidate()
-                    return true
-                }
-                if (!showFull) return false
-
-                for (pill in matchPills) {
-                    if (pill !== pillSettings && hitPill(pill, x, y)) {
-                        pill.pointerId = pid
+                val x = event.getX(idx)
+                val y = event.getY(idx)
+                for (orb in orbs) {
+                    if (orb.pointerId == MotionEvent.INVALID_POINTER_ID &&
+                        hypot(x - orb.cx, y - orb.cy) <= orb.r * 1.18f
+                    ) {
+                        orb.pointerId = pid
+                        orb.pressStartMs = SystemClock.uptimeMillis()
                         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        invalidate()
-                        return true
-                    }
-                }
-
-                for (btn in actionButtons) {
-                    if (hypot(x - btn.cx, y - btn.cy) <= btn.r * 1.18f) {
-                        btn.pointerId = pid
-                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        if (btn.isHold && btn.vk != 0) {
-                            cb.onKeyState(btn.vk, true)
+                        if (orb.kind == OrbKind.WEAPONS) {
+                            cb.onToggleWeaponPanel()
+                        } else if (orb.isHold && orb.vk != 0) {
+                            cb.onKeyState(orb.vk, true)
                         }
                         invalidate()
                         return true
                     }
-                }
-
-                if (dpadPointerId == MotionEvent.INVALID_POINTER_ID &&
-                    hypot(x - dpadCx, y - dpadCy) <= dpadR * 1.18f
-                ) {
-                    dpadPointerId = pid
-                    setDpadKey(resolveDpadKey(x, y))
-                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    invalidate()
-                    return true
                 }
                 return false
             }
 
-            MotionEvent.ACTION_MOVE -> {
-                var handled = false
-                if (dpadPointerId != MotionEvent.INVALID_POINTER_ID) {
-                    val pIdx = event.findPointerIndex(dpadPointerId)
-                    if (pIdx >= 0) {
-                        val nk = resolveDpadKey(event.getX(pIdx), event.getY(pIdx))
-                        if (nk != activeDpadVk) {
-                            setDpadKey(nk)
-                            invalidate()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                for (orb in orbs) {
+                    if (orb.pointerId == pid) {
+                        orb.pointerId = MotionEvent.INVALID_POINTER_ID
+                        if (orb.isHold && orb.vk != 0) {
+                            cb.onKeyState(orb.vk, false)
                         }
-                        handled = true
+                        invalidate()
+                        return true
                     }
                 }
-                if (actionButtons.any { it.pointerId != MotionEvent.INVALID_POINTER_ID } ||
-                    matchPills.any { it.pointerId != MotionEvent.INVALID_POINTER_ID }
-                ) {
-                    handled = true
-                }
-                return handled
+                return false
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
-                var handled = false
-                if (action == MotionEvent.ACTION_CANCEL) {
-                    releaseAllHeldKeys()
-                    invalidate()
-                    return true
-                }
-                if (pid == dpadPointerId) {
-                    dpadPointerId = MotionEvent.INVALID_POINTER_ID
-                    setDpadKey(0)
-                    handled = true
-                }
-                for (btn in actionButtons) {
-                    if (btn.pointerId == pid) {
-                        btn.pointerId = MotionEvent.INVALID_POINTER_ID
-                        if (btn.isHold && btn.vk != 0) {
-                            cb.onKeyState(btn.vk, false)
-                        } else if (btn.id == "wpn") {
-                            cb.onToggleWeaponPanel()
-                        }
-                        handled = true
-                    }
-                }
-                for (pill in matchPills) {
-                    if (pill.pointerId == pid) {
-                        pill.pointerId = MotionEvent.INVALID_POINTER_ID
-                        if (hitPill(pill, x, y)) {
-                            when (pill.id) {
-                                "settings" -> cb.onOpenSettings()
-                                "worm" -> cb.onTapKey(VK_TAB)
-                                "fuse" -> {
-                                    currentFuse = if (currentFuse >= 5) 1 else currentFuse + 1
-                                    cb.onTapKey('0'.code + currentFuse)
-                                }
-                                "cam" -> {
-                                    camPanMode = !camPanMode
-                                    cb.onToggleCamMode(camPanMode)
-                                }
-                                "pause" -> cb.onTapKey(VK_ESCAPE)
-                            }
-                        }
-                        handled = true
-                    }
-                }
-                if (handled) invalidate()
-                return handled
+            MotionEvent.ACTION_CANCEL -> {
+                releaseAllHeldKeys()
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                return orbs.any { it.pointerId != MotionEvent.INVALID_POINTER_ID }
             }
         }
         return false
+    }
+
+    fun releaseAllHeldKeys() {
+        for (orb in orbs) {
+            if (orb.pointerId != MotionEvent.INVALID_POINTER_ID) {
+                orb.pointerId = MotionEvent.INVALID_POINTER_ID
+                if (orb.isHold && orb.vk != 0) cb.onKeyState(orb.vk, false)
+            }
+        }
     }
 }

@@ -322,6 +322,7 @@ void wa_inject_mouse_wheel(WAProcess* p, int32_t delta, int32_t x, int32_t y);
 void wa_inject_key(WAProcess* p, uint32_t vk, bool down);
 void wa_inject_char(WAProcess* p, uint32_t ch);
 void wa_dump_window_tree(WAProcess* p);
+bool wa_ui_is_point_in_edit(WAProcess* p, int32_t x, int32_t y);
 
 static inline uint32_t wa_arg(CpuContext* cpu, unsigned idx) {
     return mem_rd32(cpu->mem, cpu->esp + 4u * (idx + 1u));

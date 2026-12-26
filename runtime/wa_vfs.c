@@ -89,7 +89,7 @@ static FILE* wa_mem_fopen_owned(uint8_t* buf, size_t size) {
 }
 #endif
 
-// ---------------- Path Normalization ----------------
+// ---------------- Path Normalization (collapses //, /./, and ..) ----------------
 static void wa_norm_rel(const char* win_path, char* out, size_t cap) {
     char tmp[1024];
     size_t n = 0;
@@ -103,13 +103,28 @@ static void wa_norm_rel(const char* win_path, char* out, size_t cap) {
     if (strncasecmp(r, "c:/wa/", 6) == 0) r += 6;
     else if (strncasecmp(r, "c:/", 3) == 0) r += 3;
     while (*r == '/') r++;
-    while (strncmp(r, "./", 2) == 0) r += 2;
-    size_t len = strlen(r);
-    while (len > 0 && r[len - 1] == '/') len--;
-    if (len == 1 && r[0] == '.') len = 0;
-    if (len + 1 > cap) len = cap - 1;
-    memcpy(out, r, len);
-    out[len] = '\0';
+
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", r);
+    char* segs[64];
+    int depth = 0;
+    char* saveptr = NULL;
+    for (char* seg = strtok_r(copy, "/", &saveptr); seg; seg = strtok_r(NULL, "/", &saveptr)) {
+        if (seg[0] == '\0' || strcmp(seg, ".") == 0) continue;
+        if (strcmp(seg, "..") == 0) {
+            if (depth > 0) depth--;
+            continue;
+        }
+        if (depth < 64) segs[depth++] = seg;
+    }
+    size_t pos = 0;
+    for (int i = 0; i < depth; i++) {
+        if (i > 0 && pos + 1 < cap) out[pos++] = '/';
+        size_t sl = strlen(segs[i]);
+        if (pos + sl >= cap) sl = cap > pos + 1 ? cap - pos - 1 : 0;
+        if (sl) { memcpy(out + pos, segs[i], sl); pos += sl; }
+    }
+    if (cap > 0) out[pos < cap ? pos : cap - 1] = '\0';
 }
 
 static void str_to_lower(const char* src, char* dst, size_t cap) {
@@ -150,25 +165,136 @@ static const WAAssetEntry* index_find(const WAAssetIndex* idx, const char* rel) 
 }
 
 #ifdef WA_ANDROID_APP
-static int aasset_read_fn(void* cookie, char* dst, int n) {
-    return AAsset_read((AAsset*)cookie, dst, (size_t)n);
+// Zero-reinflation O(1)-seek FILE* wrapper over AASSET_MODE_BUFFER (mmap for uncompressed
+// assets like resource.dat, single-inflate buffer for compressed assets) + 4-slot .dir cache
+// so repeated sprite opens from Gfx0.dir/Gfx1.dir/Gfx.dir/Water.dir never re-inflate zlib!
+#define WA_DIR_CACHE_SLOTS 4
+
+typedef struct {
+    char key[256];
+    uint8_t* data;
+    size_t size;
+    uint64_t last_use;
+} WADirCacheSlot;
+
+static WADirCacheSlot g_dir_cache[WA_DIR_CACHE_SLOTS];
+static uint64_t g_dir_cache_tick = 0;
+
+static void wa_dir_cache_clear(void) {
+    for (int i = 0; i < WA_DIR_CACHE_SLOTS; i++) {
+        free(g_dir_cache[i].data);
+        memset(&g_dir_cache[i], 0, sizeof(g_dir_cache[i]));
+    }
+    g_dir_cache_tick = 0;
 }
-static fpos_t aasset_seek_fn(void* cookie, fpos_t off, int whence) {
-    return (fpos_t)AAsset_seek64((AAsset*)cookie, (off64_t)off, whence);
+
+typedef struct {
+    const uint8_t* buf;
+    size_t size;
+    size_t pos;
+    AAsset* asset; // non-NULL if backed directly by AAsset_getBuffer(); NULL if backed by g_dir_cache
+} WAAssetBufCookie;
+
+static int aasset_buf_read_fn(void* cookie, char* dst, int n) {
+    WAAssetBufCookie* c = (WAAssetBufCookie*)cookie;
+    if (n <= 0 || c->pos >= c->size) return 0;
+    size_t avail = c->size - c->pos;
+    size_t take = (size_t)n < avail ? (size_t)n : avail;
+    memcpy(dst, c->buf + c->pos, take);
+    c->pos += take;
+    return (int)take;
 }
-static int aasset_close_fn(void* cookie) {
-    AAsset_close((AAsset*)cookie);
+static fpos_t aasset_buf_seek_fn(void* cookie, fpos_t off, int whence) {
+    WAAssetBufCookie* c = (WAAssetBufCookie*)cookie;
+    int64_t base = (whence == SEEK_CUR) ? (int64_t)c->pos : (whence == SEEK_END ? (int64_t)c->size : 0);
+    int64_t target = base + (int64_t)off;
+    if (target < 0) target = 0;
+    if ((size_t)target > c->size) target = (int64_t)c->size;
+    c->pos = (size_t)target;
+    return (fpos_t)c->pos;
+}
+static int aasset_buf_close_fn(void* cookie) {
+    WAAssetBufCookie* c = (WAAssetBufCookie*)cookie;
+    if (c->asset) AAsset_close(c->asset);
+    free(c);
     return 0;
+}
+
+static bool is_cached_dir_asset(const WAAssetEntry* e) {
+    size_t l = e && e->key_lower ? strlen(e->key_lower) : 0;
+    return l > 4 && strcmp(e->key_lower + l - 4, ".dir") == 0;
+}
+
+static const WADirCacheSlot* android_get_cached_dir(WAProcess* p, const WAAssetEntry* e) {
+    for (int i = 0; i < WA_DIR_CACHE_SLOTS; i++) {
+        if (g_dir_cache[i].data && strcmp(g_dir_cache[i].key, e->key_lower) == 0) {
+            g_dir_cache[i].last_use = ++g_dir_cache_tick;
+            return &g_dir_cache[i];
+        }
+    }
+    char full[1024];
+    snprintf(full, sizeof(full), "%s/assets/%s", p->asset_prefix, e->actual_path);
+    AAsset* a = AAssetManager_open((AAssetManager*)p->android_asset_mgr, full, AASSET_MODE_BUFFER);
+    if (!a) return NULL;
+    off64_t len = AAsset_getLength64(a);
+    if (len <= 0) { AAsset_close(a); return NULL; }
+    uint8_t* copy = (uint8_t*)malloc((size_t)len);
+    if (!copy) { AAsset_close(a); return NULL; }
+    const void* raw = AAsset_getBuffer(a);
+    if (raw) {
+        memcpy(copy, raw, (size_t)len);
+    } else {
+        size_t got = 0;
+        while (got < (size_t)len) {
+            int r = AAsset_read(a, copy + got, (size_t)len - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        len = (off64_t)got;
+    }
+    AAsset_close(a);
+
+    int victim = 0;
+    for (int i = 0; i < WA_DIR_CACHE_SLOTS; i++) {
+        if (!g_dir_cache[i].data) { victim = i; break; }
+        if (g_dir_cache[i].last_use < g_dir_cache[victim].last_use) victim = i;
+    }
+    free(g_dir_cache[victim].data);
+    snprintf(g_dir_cache[victim].key, sizeof(g_dir_cache[victim].key), "%s", e->key_lower);
+    g_dir_cache[victim].data = copy;
+    g_dir_cache[victim].size = (size_t)len;
+    g_dir_cache[victim].last_use = ++g_dir_cache_tick;
+    return &g_dir_cache[victim];
 }
 
 static FILE* android_open_asset_fp(WAProcess* p, const WAAssetEntry* e) {
     if (!p->android_asset_mgr || !e || e->is_dir) return NULL;
+    if (is_cached_dir_asset(e)) {
+        const WADirCacheSlot* slot = android_get_cached_dir(p, e);
+        if (slot) {
+            WAAssetBufCookie* c = (WAAssetBufCookie*)calloc(1, sizeof(WAAssetBufCookie));
+            if (!c) return NULL;
+            c->buf = slot->data;
+            c->size = slot->size;
+            FILE* f = funopen(c, aasset_buf_read_fn, NULL, aasset_buf_seek_fn, aasset_buf_close_fn);
+            if (!f) free(c);
+            return f;
+        }
+    }
     char full[1024];
     snprintf(full, sizeof(full), "%s/assets/%s", p->asset_prefix, e->actual_path);
-    AAsset* a = AAssetManager_open((AAssetManager*)p->android_asset_mgr, full, AASSET_MODE_RANDOM);
+    AAsset* a = AAssetManager_open((AAssetManager*)p->android_asset_mgr, full, AASSET_MODE_BUFFER);
     if (!a) return NULL;
-    FILE* f = funopen(a, aasset_read_fn, NULL, aasset_seek_fn, aasset_close_fn);
-    if (!f) AAsset_close(a);
+    const void* ptr = AAsset_getBuffer(a);
+    off64_t len = AAsset_getLength64(a);
+    if (!ptr || len < 0) { AAsset_close(a); return NULL; }
+    WAAssetBufCookie* c = (WAAssetBufCookie*)calloc(1, sizeof(WAAssetBufCookie));
+    if (!c) { AAsset_close(a); return NULL; }
+    c->buf = (const uint8_t*)ptr;
+    c->size = (size_t)len;
+    c->asset = a;
+    FILE* f = funopen(c, aasset_buf_read_fn, NULL, aasset_buf_seek_fn, aasset_buf_close_fn);
+    if (!f) { AAsset_close(a); free(c); }
     return f;
 }
 
@@ -182,11 +308,17 @@ static bool android_read_asset_all(WAProcess* p, const WAAssetEntry* e, uint8_t*
     if (len < 0) { AAsset_close(a); return false; }
     uint8_t* buf = (uint8_t*)malloc((size_t)len + 1u);
     if (!buf) { AAsset_close(a); return false; }
+    const void* raw = AAsset_getBuffer(a);
     size_t got = 0;
-    while (got < (size_t)len) {
-        int r = AAsset_read(a, buf + got, (size_t)len - got);
-        if (r <= 0) break;
-        got += (size_t)r;
+    if (raw) {
+        if (len > 0) memcpy(buf, raw, (size_t)len);
+        got = (size_t)len;
+    } else {
+        while (got < (size_t)len) {
+            int r = AAsset_read(a, buf + got, (size_t)len - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
     }
     AAsset_close(a);
     buf[got] = 0;
@@ -262,6 +394,9 @@ void wa_vfs_set_android_assets(WAProcess* p, void* aasset_mgr, const char* prefi
 }
 
 void wa_vfs_destroy(WAProcess* p) {
+#ifdef WA_ANDROID_APP
+    wa_dir_cache_clear();
+#endif
     WAAssetIndex* idx = (WAAssetIndex*)p->vfs_index;
     if (!idx) return;
     for (uint32_t i = 0; i < idx->count; i++) {
@@ -314,6 +449,14 @@ static bool vfs_read_raw_exact(WAProcess* p, const char* win_path, uint8_t** out
 
 bool wa_vfs_read_all(WAProcess* p, const char* win_path, uint8_t** out_buf, size_t* out_size) {
     if (vfs_read_raw_exact(p, win_path, out_buf, out_size)) return true;
+    // Fallback: some stream lookups omit leading "DATA\"
+    char rel[1024];
+    wa_norm_rel(win_path, rel, sizeof(rel));
+    if (strncasecmp(rel, "streams/", 8) == 0) {
+        char prefixed[1024];
+        snprintf(prefixed, sizeof(prefixed), "DATA/%s", rel);
+        if (wa_vfs_read_all(p, prefixed, out_buf, out_size)) return true;
+    }
     // Transparent lossless .flac / .mp3 fallback for .wav requests
     size_t len = win_path ? strlen(win_path) : 0;
     if (len > 4 && !strcasecmp(win_path + len - 4, ".wav")) {

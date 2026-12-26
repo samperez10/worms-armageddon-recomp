@@ -192,14 +192,29 @@ static uint32_t drain_events(WAAndroidSession* s) {
     return n;
 }
 
-static bool detect_in_match(WAProcess* p, uint32_t w, uint32_t h) {
-    if (w > 640u || h > 480u) return true;
-    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
-        if (p->windows[i].used && p->windows[i].is_dialog && p->windows[i].visible) {
-            return false;
+static bool detect_in_match(WAProcess* p, const uint32_t* rgba, uint32_t w, uint32_t h) {
+    bool is_match_res = (w > 640u || h > 480u);
+    if (!is_match_res) {
+        for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+            if (p->windows[i].used && p->windows[i].is_dialog && p->windows[i].visible) {
+                return false;
+            }
         }
+        if (!(p->in_game_opengl && p->present_count > 10)) return false;
     }
-    return p->in_game_opengl && p->present_count > 10;
+    // Keep touch controls hidden during the black pie-chart loading screen (<20% non-black pixels)
+    if (rgba && w > 0 && h > 0) {
+        uint32_t total = w * h;
+        uint32_t step = total > 2048u ? (total / 2048u) : 1u;
+        uint32_t sampled = 0, lit = 0;
+        for (uint32_t i = 0; i < total; i += step) {
+            sampled++;
+            uint32_t px = rgba[i];
+            if ((px & 0x00fcfcfcu) != 0u) lit++;
+        }
+        if (sampled > 0 && (lit * 100u) < (sampled * 20u)) return false;
+    }
+    return true;
 }
 
 static bool detect_main_menu_logo(WAProcess* p, bool in_match,
@@ -228,7 +243,7 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     if (!s->fb_back) return;
     memcpy(s->fb_back, rgba, bytes);
 
-    bool in_match_now = detect_in_match(p, w, h);
+    bool in_match_now = detect_in_match(p, rgba, w, h);
     int32_t lx = 0, ly = 0, lw = 0, lh = 0;
     bool on_mm = detect_main_menu_logo(p, in_match_now, &lx, &ly, &lw, &lh);
 
@@ -876,6 +891,39 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeGetLogoRect(
     };
     (*env)->SetFloatArrayRegion(env, outRect, 0, 4, rect);
     return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeGetViewportRect(
+    JNIEnv* env, jobject thiz, jlong sid, jfloatArray outRect) {
+    (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s || !outRect) return JNI_FALSE;
+
+    pthread_mutex_lock(&s->surf_lock);
+    int32_t vx = s->vp_x, vy = s->vp_y, vw = s->vp_w, vh = s->vp_h;
+    int32_t sh = s->surf_h;
+    pthread_mutex_unlock(&s->surf_lock);
+
+    if (vw <= 0 || vh <= 0 || sh <= 0) return JNI_FALSE;
+    float top_y = (float)(sh - (vy + vh));
+    jfloat rect[4] = {
+        (float)vx,
+        top_y,
+        (float)(vx + vw),
+        top_y + (float)vh
+    };
+    (*env)->SetFloatArrayRegion(env, outRect, 0, 4, rect);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeIsPointInEditField(
+    JNIEnv* env, jobject thiz, jlong sid, jint gx, jint gy) {
+    (void)env; (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s || !s->running || s->quit_requested) return JNI_FALSE;
+    return wa_ui_is_point_in_edit(&s->proc, (int32_t)gx, (int32_t)gy) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
