@@ -22,7 +22,7 @@ import kotlin.math.roundToInt
 /**
  * Clean, modern Worms Armageddon HUD & Main Menu branding overlay:
  * - Main Menu ONLY:
- *     1) Borderless drop-shadowed "v3.8.1 · xnote12" embedded directly inside the top-right
+ *     1) Borderless drop-shadowed "v1.0.0 · xnote12" (recomp version) embedded directly inside the top-right
  *        corner of the actual 640x480 Main Menu viewport (matching Diner Dash 1 recomp).
  *     2) Tilted -5 deg #3DDC84 military stencil ANDROID badge + Bugdroid head beside the logo.
  * - Live Match ONLY (when hudEnabled == true):
@@ -367,16 +367,26 @@ class TouchHudView(
         canvas.restore()
     }
 
+    private val recompVersionLabel: String by lazy {
+        val ver = try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        } catch (_: Throwable) {
+            null
+        }?.takeIf { it.isNotBlank() } ?: "1.0.0"
+        if (ver.startsWith("v", ignoreCase = true)) ver else "v$ver"
+    }
+
     /**
-     * Borderless, crisp drop-shadowed "v3.8.1 · xnote12" embedded directly inside the top-right
-     * corner of the actual 640x480 Main Menu game screen viewport (matching Diner Dash 1 recomp).
+     * Borderless, crisp drop-shadowed "v1.0.0 · xnote12" (recomp version) embedded directly
+     * inside the top-right corner of the actual 640x480 Main Menu game screen viewport.
      */
     private fun drawEmbeddedMainMenuCredit(canvas: Canvas) {
         val rightEdge = if (!vpRect.isEmpty) vpRect.right else width.toFloat()
         val topEdge = if (!vpRect.isEmpty) vpRect.top else 0f
         if (rightEdge <= 0f) return
 
-        val verText = "v3.8.1"
+        val verText = recompVersionLabel
         val dotText = " · "
         val authorText = "xnote12"
 
