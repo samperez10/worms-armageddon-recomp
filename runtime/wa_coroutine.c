@@ -353,5 +353,38 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
         }
         return false;
     }
+    // WA.exe GameNet 50Hz tick (CGameNetTCP::Tick 0x58c3d0 + CGameNet::Tick base 0x53dfd0):
+    // 1) Clamp hardcoded 1999 dial-up packet batching countdown ([ecx+0x1c] = 50..100 ticks = 1..2s)
+    //    to 0 so queued move/aim/attack commands flush on the very same 20ms tick (50x-100x faster,
+    //    zero empty packets when idle, 100% LZSS framing & <75% backpressure preserved, 100% PC WA v3.8.1 compatible).
+    // 2) For Host CGameNetTCP (0x58c3d0, [self+0xc] == 0), sanitize any peer slot with a NULL
+    //    peer_sockets[i-1] pointer to disconnected (-2) so peer drops never crash Host.
+    if (va == 0x0058c3d0u || va == 0x0053dfd0u) {
+        uint32_t self = ctx->ecx;
+        if (wa_hook_ptr_ok(self, 0x24u)) {
+            mem_wr32(ctx->mem, self + 0x1cu, 0u);
+        }
+        if (va == 0x0058c3d0u && wa_hook_ptr_ok(self, 0xf38u) &&
+            mem_rd32(ctx->mem, self + 0x0cu) == 0u) {
+            int32_t npeers = (int32_t)mem_rd32(ctx->mem, self + 0xf30u);
+            if (npeers > 0 && npeers <= 12) {
+                for (int32_t i = 0; i < npeers; i++) {
+                    uint32_t st_va = self + 0xed0u + (uint32_t)i * 4u;
+                    int32_t st_val = (int32_t)mem_rd32(ctx->mem, st_va);
+                    if (st_val >= -1) {
+                        uint32_t psock = mem_rd32(ctx->mem, self + 0xf00u + (uint32_t)i * 4u);
+                        if (!wa_hook_ptr_ok(psock, 0x0cu) || mem_rd32(ctx->mem, psock) == 0u) {
+                            mem_wr32(ctx->mem, st_va, 0xfffffffeu); // -2 disconnected
+                        }
+                    }
+                }
+            }
+        }
+        orig(ctx);
+        if (wa_hook_ptr_ok(self, 0x24u)) {
+            mem_wr32(ctx->mem, self + 0x1cu, 0u);
+        }
+        return true;
+    }
     return false;
 }

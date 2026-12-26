@@ -407,10 +407,10 @@ static void on_game_idle(WAProcess* p) {
     }
     p->audio_paused = s->paused;
 
-    // Event-driven wait: never sleep inside PeekMessageA (so modal loops like the
-    // Connecting dialog reach OnIdle/ShowWindow immediately). Outside PeekMessageA,
-    // ppoll() on active sockets + wake_fd wakes in <0.2ms on any LAN packet or touch input!
-    if (handled == 0 && !p->in_peek_message) {
+    // Event-driven wait: never sleep inside PeekMessageA or when a Win32/socket message
+    // is already queued in p->msgs[]. Outside that, ppoll() on active sockets + wake_fd
+    // wakes in <0.2ms on any LAN packet or touch input!
+    if (handled == 0 && !p->in_peek_message && p->msg_count == 0u) {
         uint32_t wait_us;
         if (s->paused && lan_active) {
             wait_us = 4000u;

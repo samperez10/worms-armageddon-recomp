@@ -18,7 +18,7 @@
 
 // ---------------- DirectSound 7 + WinMM mmio* + miniaudio Software Mixer ----------------
 
-#define WA_DS_MAX_BUFFERS 256
+#define WA_DS_MAX_BUFFERS 512
 #define WA_MMIO_MAX_FILES 64
 #define WA_MIX_RATE       44100u
 
@@ -69,6 +69,7 @@ typedef struct {
     WAMmioFile mmio[WA_MMIO_MAX_FILES];
     uint64_t mixed_frames;
     uint64_t active_play_calls;
+    uint32_t mix_rate;
 #ifdef WA_ENABLE_MINIAUDIO
     ma_device device;
     bool device_started;
@@ -80,6 +81,7 @@ static WAAudioState* ensure_audio(WAProcess* p) {
     WAAudioState* st = (WAAudioState*)calloc(1, sizeof(WAAudioState));
     pthread_mutex_init(&st->lock, NULL);
     st->lock_init = true;
+    st->mix_rate = WA_MIX_RATE;
     p->audio_state = st;
     return st;
 }
@@ -98,11 +100,14 @@ static void start_audio_device_if_needed(WAProcess* p, WAAudioState* st) {
     ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
     cfg.playback.format = ma_format_f32;
     cfg.playback.channels = 2;
-    cfg.sampleRate = WA_MIX_RATE;
     cfg.dataCallback = wa_ma_callback;
     cfg.pUserData = p;
 #ifdef WA_ANDROID_APP
-    // Low-latency AAudio profile (~15-20ms) so footsteps, jumps, and explosions sync tightly in LAN
+    // Open at Android's native hardware sample rate (cfg.sampleRate = 0, typically 48000 Hz)
+    // with AAUDIO_USAGE_GAME + low-latency profile so AudioFlinger grants true FastTrack (~10-20ms)
+    // instead of rejecting FastTrack for 44100 Hz software resampling (+100-180ms lag)!
+    cfg.sampleRate = 0;
+    cfg.aaudio.usage = ma_aaudio_usage_game;
     cfg.performanceProfile = ma_performance_profile_low_latency;
     cfg.periodSizeInMilliseconds = 10;
     cfg.periods = 2;
@@ -113,13 +118,16 @@ static void start_audio_device_if_needed(WAProcess* p, WAAudioState* st) {
         rc = ma_device_init(NULL, &cfg, &st->device);
     }
     if (rc != MA_SUCCESS) {
+        cfg.sampleRate = WA_MIX_RATE;
         cfg.performanceProfile = ma_performance_profile_conservative;
         rc = ma_device_init(NULL, &cfg, &st->device);
     }
     if (rc == MA_SUCCESS) {
 #else
+    cfg.sampleRate = WA_MIX_RATE;
     if (ma_device_init(NULL, &cfg, &st->device) == MA_SUCCESS) {
 #endif
+        st->mix_rate = st->device.sampleRate ? st->device.sampleRate : WA_MIX_RATE;
         if (ma_device_start(&st->device) == MA_SUCCESS) {
             st->device_started = true;
         } else {
@@ -178,6 +186,7 @@ void wa_audio_mix_frames(WAProcess* p, float* out_stereo, uint32_t frame_count) 
     const uint8_t* mem = p->cpu.mem;
     int limit = st->max_slot;
     if (limit > WA_DS_MAX_BUFFERS) limit = WA_DS_MAX_BUFFERS;
+    uint32_t out_rate = st->mix_rate ? st->mix_rate : WA_MIX_RATE;
     for (int i = 0; i < limit; i++) {
         WADsBuffer* b = &st->bufs[i];
         if (!b->used || !b->playing || b->is_primary || !b->data_va || b->data_size == 0) continue;
@@ -187,7 +196,7 @@ void wa_audio_mix_frames(WAProcess* p, float* out_stereo, uint32_t frame_count) 
         uint32_t total_frames = b->data_size / frame_bytes;
         if (total_frames == 0) continue;
 
-        double step = (double)(b->freq ? b->freq : (b->sample_rate ? b->sample_rate : 22050u)) / (double)WA_MIX_RATE;
+        double step = (double)(b->freq ? b->freq : (b->sample_rate ? b->sample_rate : 22050u)) / (double)out_rate;
         float gl = b->gain_l, gr = b->gain_r;
         if (gl == 0.0f && gr == 0.0f) {
             b->play_frame += step * (double)frame_count;

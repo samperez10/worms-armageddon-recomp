@@ -589,6 +589,14 @@ static void on_idle(WAProcess* p) {
     }
 }
 
+static void dummy_gamenet_tick(CpuContext* c) {
+    // Verify flush_countdown was already clamped to 0 on entry, then reset to 0x32 like WA.exe
+    if (mem_rd32(c->mem, c->ecx + 0x1cu) != 0u) {
+        mem_wr32(c->mem, c->ecx + 0x20u, 0xbad00001u);
+    }
+    mem_wr32(c->mem, c->ecx + 0x1cu, 0x32u);
+}
+
 static uint32_t call_ws(WAProcess* p, const char* name, int nargs, const uint32_t* args) {
     CpuContext* c = &p->cpu;
     uint32_t saved_esp = c->esp;
@@ -733,8 +741,51 @@ static int run_net_loopback_test(void) {
         return 53;
     }
     int32_t rtt_ms = wa_net_get_rtt_ms(p);
+    // Verify wa_net_wait_us ALSO wakes immediately when data is already buffered and read_notified==true
+    // (critical for WA.exe's direct in-match recv() polling inside sub_58c7b0!)
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    bool woke_direct = wa_net_wait_us(p, -1, 50000u);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double direct_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    if (!woke_direct || direct_ms >= 5.0) {
+        fprintf(stderr, "wa_net_wait_us direct-poll failed: woke=%d ms=%.3f\n", (int)woke_direct, direct_ms);
+        return 55;
+    }
     // Drain the second payload cleanly
     call_ws(p, "recv", 4, a_recv);
+    // Verify 0x0058c3d0 GameNetTCP hook clamps flush_countdown ([ecx+0x1c]) to 0 & guards NULL peer_sockets
+    uint32_t fake_gn = wa_heap_alloc(p, 0x1000u, true);
+    mem_wr32(arena, fake_gn + 0x0cu, 0u);          // Host
+    mem_wr32(arena, fake_gn + 0x1cu, 0x64u);       // 100-tick (2000ms) dial-up countdown
+    mem_wr32(arena, fake_gn + 0xf30u, 1u);         // 1 peer
+    mem_wr32(arena, fake_gn + 0xed0u, 1u);         // peer status alive
+    mem_wr32(arena, fake_gn + 0xf00u, 0u);         // NULL peer_sockets[0]
+    p->cpu.ecx = fake_gn;
+    if (!recomp_cheat_hook(&p->cpu, 0x0058c3d0u, dummy_gamenet_tick)) {
+        fprintf(stderr, "0x0058c3d0 hook did not fire\n"); return 61;
+    }
+    if (mem_rd32(arena, fake_gn + 0x20u) != 0u || mem_rd32(arena, fake_gn + 0x1cu) != 0u) {
+        fprintf(stderr, "0x0058c3d0 hook did not clamp flush_countdown to 0\n"); return 62;
+    }
+    if (mem_rd32(arena, fake_gn + 0xed0u) != 0xfffffffeu) {
+        fprintf(stderr, "0x0058c3d0 hook did not sanitize NULL peer_sockets[0]\n"); return 63;
+    }
+    // Test lazy PF + rep stosw/stosd bit-exactness right here too!
+    set_szp8(&p->cpu, 0x03u); // even parity (2 bits) -> PF=1
+    if (!cc_pf(&p->cpu)) { fprintf(stderr, "lazy PF failed for 0x03\n"); return 56; }
+    recomp_sync_pf(&p->cpu);
+    if (!(p->cpu.eflags & RECOMP_FLAG_PF)) { fprintf(stderr, "recomp_sync_pf failed for 0x03\n"); return 57; }
+    set_szp32(&p->cpu, 0x01u); // odd parity (1 bit) -> PF=0
+    if (cc_pf(&p->cpu)) { fprintf(stderr, "lazy PF failed for 0x01\n"); return 58; }
+    recomp_sync_pf(&p->cpu);
+    if (p->cpu.eflags & RECOMP_FLAG_PF) { fprintf(stderr, "recomp_sync_pf failed for 0x01\n"); return 59; }
+    uint32_t stos_va = wa_heap_alloc(p, 64u, true);
+    p->cpu.eflags &= ~RECOMP_FLAG_DF;
+    p->cpu.edi = stos_va; p->cpu.eax = 0x12345678u; p->cpu.ecx = 4u;
+    op_rep_stosd(&p->cpu);
+    if (mem_rd32(arena, stos_va) != 0x12345678u || mem_rd32(arena, stos_va + 12u) != 0x12345678u || p->cpu.ecx != 0u) {
+        fprintf(stderr, "op_rep_stosd failed\n"); return 60;
+    }
     uint32_t cli2 = call_ws(p, "socket", 3, a_sock);
     uint32_t a_conn2[3] = {cli2, sa_va, 16u};
     if (call_ws(p, "connect", 3, a_conn2) != 0u) { fprintf(stderr, "connect2 failed\n"); return 43; }

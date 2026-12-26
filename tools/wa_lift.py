@@ -33,6 +33,7 @@ WA_STATIC_LONGJMP_VA = 0x005D6926
 # - 0x535046: Esc Pause Menu & Confirm Popup draw (Hide cursor toggle)
 # - 0x5408F0 / 0x535B10: Esc Pause Menu "Minimize Game" -> "Resume Game" on Android
 # - 0x554520 / 0x55A0C0: Track active cam_mgr & turn_mgr for 1:1 touch camera pan & target placement
+# - 0x58C3D0 / 0x53DFD0: Real-time Wi-Fi LAN packet flush (clamp 1-2s dial-up countdown to 0) + Host safety guard
 WA_HOOK_VAS = {
     0x00564760,
     0x00564730,
@@ -42,6 +43,8 @@ WA_HOOK_VAS = {
     0x00535B10,
     0x00554520,
     0x0055A0C0,
+    0x0058C3D0,
+    0x0053DFD0,
 }
 
 

@@ -447,18 +447,25 @@ bool wa_net_wait_us(WAProcess* p, int wake_fd, uint32_t timeout_us) {
     if (st) {
         for (int i = 0; i < WA_MAX_SOCKETS; i++) {
             const WASocket* s = &st->socks[i];
-            if (!s->used || s->fd < 0 || !s->async_hwnd || !s->async_mask) continue;
+            if (!s->used || s->fd < 0) continue;
             short ev = 0;
-            if (s->connecting) {
-                ev |= POLLOUT;
-            } else if (s->listening) {
-                if ((s->async_mask & WA_FD_ACCEPT) && !s->accept_notified) ev |= POLLIN;
-            } else if (s->type == SOCK_DGRAM || s->connected) {
-                if (((s->async_mask & WA_FD_READ) && !s->read_notified) ||
-                    ((s->async_mask & WA_FD_CLOSE) && !s->eof_sent)) {
-                    ev |= POLLIN;
+            if (s->type == SOCK_STREAM && s->connected && !s->eof_sent) {
+                // Always wake on incoming TCP data even when read_notified is set or
+                // async_hwnd is 0, because WA.exe polls recv() directly in sub_58c7b0!
+                ev |= POLLIN;
+            }
+            if (s->async_hwnd && s->async_mask) {
+                if (s->connecting) {
+                    ev |= POLLOUT;
+                } else if (s->listening) {
+                    if ((s->async_mask & WA_FD_ACCEPT) && !s->accept_notified) ev |= POLLIN;
+                } else if (s->type == SOCK_DGRAM || s->connected) {
+                    if (((s->async_mask & WA_FD_READ) && !s->read_notified) ||
+                        ((s->async_mask & WA_FD_CLOSE) && !s->eof_sent)) {
+                        ev |= POLLIN;
+                    }
+                    if ((s->async_mask & WA_FD_WRITE) && s->write_ready_pending) ev |= POLLOUT;
                 }
-                if ((s->async_mask & WA_FD_WRITE) && s->write_ready_pending) ev |= POLLOUT;
             }
             if (ev) {
                 pfds[nfds].fd = s->fd;
