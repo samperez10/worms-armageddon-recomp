@@ -8,7 +8,9 @@ Native **Android ARM64** port of **Worms Armageddon v3.8.1**, built for smooth t
 
 ## Sneak Peek
 
-*Screenshots coming soon.*
+| Main Menu | In-Match Gameplay |
+| :---: | :---: |
+| <img src="docs/screenshots/main_menu.png" alt="Worms Armageddon Android Main Menu" height="240" /> | <img src="docs/screenshots/in_match.png" alt="Worms Armageddon Android In-Match Gameplay" height="240" /> |
 
 ---
 
