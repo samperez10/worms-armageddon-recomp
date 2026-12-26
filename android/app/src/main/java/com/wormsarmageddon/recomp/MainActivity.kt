@@ -76,6 +76,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val STATE_WEAPON_PANEL_OPEN = 16
         private const val STATE_ESC_MENU_OPEN = 32
         private const val STATE_CAN_SWITCH_WORM = 64
+        private const val STATE_TARGETING_MODE = 128
     }
 
     private external fun nativeStartGame(
@@ -108,6 +109,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeSendMouseMove(sid: Long, gx: Int, gy: Int)
     private external fun nativeSendMouseButton(sid: Long, btn: Int, down: Boolean, gx: Int, gy: Int)
     private external fun nativeSendMouseDblClk(sid: Long, btn: Int, gx: Int, gy: Int)
+    private external fun nativePanCamera(sid: Long, dxSurfPx: Float, dySurfPx: Float)
+    private external fun nativeRefocusCamera(sid: Long)
     private external fun nativeSendKey(sid: Long, vk: Int, down: Boolean)
     private external fun nativeSendChar(sid: Long, ch: Int)
     private external fun nativeGetUiState(sid: Long): Int
@@ -148,7 +151,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var weaponPanelOpen = false
     private var escMenuOpen = false
     private var canSwitchWorm = false
+    private var targetingMode = false
     private var userPannedCamera = false
+    private var lastPanX = 0f
+    private var lastPanY = 0f
 
     // Virtual stick / hardware gamepad edge-triggered directional state
     private var stickLeft = false
@@ -210,6 +216,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     weaponPanelOpen = false
                     escMenuOpen = false
                     canSwitchWorm = false
+                    targetingMode = false
                     userPannedCamera = false
                     touchHud.inMatch = nowInMatch
                     touchHud.weaponPanelOpen = false
@@ -217,6 +224,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     updateMatchControlsVisibility()
                     syncQuickMenuState()
                 }
+                targetingMode = nowInMatch && ((mask and STATE_TARGETING_MODE) != 0)
                 val nowCanSwitch = nowInMatch && ((mask and STATE_CAN_SWITCH_WORM) != 0)
                 if (nowCanSwitch != canSwitchWorm) {
                     canSwitchWorm = nowCanSwitch
@@ -308,6 +316,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             this,
             object : TouchHudView.Callbacks {
                 override fun onKeyState(vk: Int, down: Boolean) {
+                    if (down && vk == TouchHudView.VK_SPACE && userPannedCamera) {
+                        refocusActiveWorm()
+                    }
                     if (sessionId != 0L) nativeSendKey(sessionId, vk, down)
                 }
                 override fun onToggleWeaponPanel() {
@@ -474,7 +485,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun refocusActiveWorm() {
         if (sessionId == 0L || !inMatch) return
         userPannedCamera = false
-        recenterCameraCursor()
+        nativeRefocusCamera(sessionId)
         tapKey(TouchHudView.VK_HOME)
     }
 
@@ -552,7 +563,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val ax = abs(x)
         val ay = abs(y)
 
-        if ((ax >= dz || ay >= dz) && userPannedCamera) {
+        if ((ax >= dz || ay >= dz) && userPannedCamera && (!targetingMode || ay >= dz)) {
             refocusActiveWorm()
         }
 
@@ -612,32 +623,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         longPressRunnable = null
     }
 
-    private fun sendRelativeCameraPan(dx: Float, dy: Float) {
-        val packed = nativeGetFramebufferSize(sessionId)
-        val fw = ((packed ushr 16) and 0xFFFF).coerceAtLeast(640)
-        val fh = (packed and 0xFFFF).coerceAtLeast(480)
-        val deadzone = 14f * resources.displayMetrics.density
-        // Inverted drag (natural map panning: drag left -> look right, drag right -> look left)
-        val gx = when {
-            dx < -deadzone -> fw - 2
-            dx > deadzone -> 2
-            else -> fw / 2
-        }
-        val gy = when {
-            dy < -deadzone -> fh - 2
-            dy > deadzone -> 2
-            else -> fh / 2
-        }
-        userPannedCamera = true
-        nativeSendMouseMove(sessionId, gx, gy)
-    }
-
-    private fun recenterCameraCursor() {
+    private fun panCameraByDelta(dxSurfPx: Float, dySurfPx: Float) {
         if (sessionId == 0L) return
-        val packed = nativeGetFramebufferSize(sessionId)
-        val fw = ((packed ushr 16) and 0xFFFF).coerceAtLeast(640)
-        val fh = (packed and 0xFFFF).coerceAtLeast(480)
-        nativeSendMouseMove(sessionId, fw / 2, fh / 2)
+        userPannedCamera = true
+        nativePanCamera(sessionId, dxSurfPx, dySurfPx)
     }
 
     private fun handleSurfaceTouch(event: MotionEvent): Boolean {
@@ -663,11 +652,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 twoFingerDownMs = SystemClock.uptimeMillis()
                 twoFingerStartX = (event.getX(0) + event.getX(1)) * 0.5f
                 twoFingerStartY = (event.getY(0) + event.getY(1)) * 0.5f
+                lastPanX = twoFingerStartX
+                lastPanY = twoFingerStartY
             } else if (action == MotionEvent.ACTION_MOVE) {
                 val mx = (event.getX(0) + event.getX(1)) * 0.5f
                 val my = (event.getY(0) + event.getY(1)) * 0.5f
                 if (inMatch) {
-                    sendRelativeCameraPan(mx - twoFingerStartX, my - twoFingerStartY)
+                    panCameraByDelta(mx - lastPanX, my - lastPanY)
+                    lastPanX = mx
+                    lastPanY = my
                 } else {
                     val (gx, gy) = mapPoint(mx, my)
                     nativeSendMouseMove(sessionId, gx, gy)
@@ -687,8 +680,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                             if (sessionId != 0L) nativeSendMouseButton(sessionId, BTN_RIGHT, false, gx, gy)
                         }, 45L)
                     }
-                } else if (inMatch) {
-                    recenterCameraCursor()
                 }
             }
             return true
@@ -697,7 +688,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (twoFingerGesture) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 twoFingerGesture = false
-                if (inMatch) recenterCameraCursor()
             }
             return true
         }
@@ -824,6 +814,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     activePointerId = event.getPointerId(0)
                     touchDownX = event.x
                     touchDownY = event.y
+                    lastPanX = event.x
+                    lastPanY = event.y
                     touchDownMs = SystemClock.uptimeMillis()
                     touchIsPanning = false
                     return true
@@ -833,50 +825,50 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     if (idx >= 0) {
                         val cx = event.getX(idx)
                         val cy = event.getY(idx)
-                        val dx = cx - touchDownX
-                        val dy = cy - touchDownY
-                        if (touchIsPanning || hypot(dx, dy) > 14f * density) {
-                            touchIsPanning = true
-                            sendRelativeCameraPan(dx, dy)
+                        if (!touchIsPanning) {
+                            if (hypot(cx - touchDownX, cy - touchDownY) > 12f * density) {
+                                touchIsPanning = true
+                                panCameraByDelta(cx - lastPanX, cy - lastPanY)
+                                lastPanX = cx
+                                lastPanY = cy
+                            }
+                        } else {
+                            panCameraByDelta(cx - lastPanX, cy - lastPanY)
+                            lastPanX = cx
+                            lastPanY = cy
                         }
                     }
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val idx = event.findPointerIndex(activePointerId)
-                    if (idx >= 0 && action == MotionEvent.ACTION_UP) {
+                    if (idx >= 0 && action == MotionEvent.ACTION_UP && !touchIsPanning) {
                         val sx = event.getX(idx)
                         val sy = event.getY(idx)
-                        if (touchIsPanning) {
-                            // Immediately stop edge-scroll drift on lift!
-                            recenterCameraCursor()
-                        } else {
-                            val now = SystemClock.uptimeMillis()
-                            val dblDist = hypot(sx - lastTapX, sy - lastTapY)
-                            val isDoubleTap = (now - lastTapMs) < 300L && dblDist < 36f * density
-                            lastTapMs = now
-                            lastTapX = sx
-                            lastTapY = sy
+                        val now = SystemClock.uptimeMillis()
+                        val dblDist = hypot(sx - lastTapX, sy - lastTapY)
+                        val isDoubleTap = !targetingMode && (now - lastTapMs) < 300L && dblDist < 36f * density
+                        lastTapMs = now
+                        lastTapX = sx
+                        lastTapY = sy
 
-                            if (isDoubleTap) {
-                                // Double-tap empty battlefield -> snap camera right back to active worm!
+                        if (isDoubleTap) {
+                            // Double-tap empty battlefield -> snap camera right back to active worm!
+                            surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            refocusActiveWorm()
+                        } else {
+                            val (gx, gy) = mapPoint(sx, sy)
+                            if (targetingMode) {
                                 surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                                refocusActiveWorm()
-                            } else {
-                                val (gx, gy) = mapPoint(sx, sy)
-                                nativeSendMouseMove(sessionId, gx, gy)
-                                nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
-                                uiHandler.postDelayed({
-                                    if (sessionId != 0L) {
-                                        nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
-                                        // Re-center cursor after tap so edge taps NEVER cause camera drift!
-                                        uiHandler.postDelayed({ recenterCameraCursor() }, 45L)
-                                    }
-                                }, 45L)
                             }
+                            nativeSendMouseMove(sessionId, gx, gy)
+                            nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
+                            uiHandler.postDelayed({
+                                if (sessionId != 0L) {
+                                    nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                                }
+                            }, 45L)
                         }
-                    } else if (touchIsPanning) {
-                        recenterCameraCursor()
                     }
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     touchIsPanning = false

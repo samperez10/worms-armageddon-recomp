@@ -317,6 +317,8 @@ typedef struct WAProcess {
     bool in_match;
     bool hide_cursor;
     uint32_t resume_str_va;
+    uint32_t active_cam_mgr;
+    uint32_t active_turn_mgr;
     void* host_userdata;
 } WAProcess;
 
@@ -343,6 +345,9 @@ bool wa_ui_is_esc_menu_open(WAProcess* p);
 bool wa_ui_get_esc_menu_rect(WAProcess* p, int32_t* out_x, int32_t* out_y,
                              int32_t* out_w, int32_t* out_h, uint32_t* out_state);
 bool wa_ui_can_switch_worm(WAProcess* p);
+bool wa_ui_is_targeting_mode(WAProcess* p);
+void wa_ui_pan_camera(WAProcess* p, int32_t dx_px, int32_t dy_px);
+void wa_ui_refocus_camera(WAProcess* p);
 bool wa_ui_quit_match_to_menu(WAProcess* p);
 void wa_ui_sync_in_match_cursor(WAProcess* p, int32_t gx, int32_t gy);
 

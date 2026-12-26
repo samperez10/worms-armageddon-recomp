@@ -714,6 +714,101 @@ bool wa_ui_can_switch_worm(WAProcess* p) {
     return mem_rd32(p->cpu.mem, game_env + 0x5ecu) != 0u;
 }
 
+static uint32_t wa_get_active_cam_mgr(WAProcess* p, uint32_t game_env) {
+    if (!p || !p->cpu.mem || !game_env) return 0;
+    uint32_t cm = p->active_cam_mgr;
+    if (!wa_guest_ptr_ok(cm, 0xc0u)) return 0;
+    if (mem_rd32(p->cpu.mem, cm + 0x2cu) != game_env) return 0;
+    return cm;
+}
+
+static uint32_t wa_get_active_turn_mgr(WAProcess* p, uint32_t game_env) {
+    if (!p || !p->cpu.mem || !game_env) return 0;
+    uint32_t tm = p->active_turn_mgr;
+    if (!wa_guest_ptr_ok(tm, 0x420u)) return 0;
+    if (mem_rd32(p->cpu.mem, tm + 0x2cu) != game_env) return 0;
+    if (mem_rd32(p->cpu.mem, tm + 0x3cu) == 0u) return 0;
+    // Match sub_55a0c0 (0x55a0d1..0x55a0db): only active local-human turn manager
+    uint32_t cfg = mem_rd32(p->cpu.mem, game_env + 0x24u);
+    if (wa_guest_ptr_ok(cfg, 0xda00u)) {
+        int32_t local_id = (int32_t)(int8_t)mem_rd8(p->cpu.mem, cfg + 0xd9dcu);
+        int32_t tm_id = (int32_t)mem_rd32(p->cpu.mem, tm + 0x40u);
+        if (tm_id != local_id) return 0;
+    }
+    return tm;
+}
+
+bool wa_ui_is_targeting_mode(WAProcess* p) {
+    uint32_t game_env = 0;
+    uint32_t session = wa_get_in_match_session(p, NULL, &game_env);
+    if (!session || !game_env) return false;
+    if (wa_ui_is_esc_menu_open(p)) return false;
+    WAWeaponPanelInfo wpi;
+    if (wa_ui_get_weapon_panel_info(p, &wpi)) return false;
+    uint32_t tm = wa_get_active_turn_mgr(p, game_env);
+    if (!tm) return false;
+    return mem_rd32(p->cpu.mem, tm + 0x3d0u) != 0u;
+}
+
+void wa_ui_pan_camera(WAProcess* p, int32_t dx_px, int32_t dy_px) {
+    uint32_t input_mgr = 0, game_env = 0;
+    uint32_t session = wa_get_in_match_session(p, &input_mgr, &game_env);
+    if (!session || !input_mgr || !game_env) return;
+    uint8_t* mem = p->cpu.mem;
+
+    // Natural 1:1 touch drag: dragging finger right (dx > 0) pans camera left (cam_x decreases)
+    int64_t cam_x = (int64_t)(int32_t)mem_rd32(mem, game_env + 0x8cbcu) - ((int64_t)dx_px << 16);
+    int64_t cam_y = (int64_t)(int32_t)mem_rd32(mem, game_env + 0x8cc0u) - ((int64_t)dy_px << 16);
+
+    int32_t min_x = (int32_t)mem_rd32(mem, game_env + 0x779cu);
+    int32_t max_x = (int32_t)mem_rd32(mem, game_env + 0x77a0u);
+    if (max_x > min_x) {
+        int64_t lo_x = (int64_t)min_x - (128LL << 16);
+        int64_t hi_x = (int64_t)max_x + (128LL << 16);
+        if (cam_x < lo_x) cam_x = lo_x;
+        if (cam_x > hi_x) cam_x = hi_x;
+    }
+    int32_t water_y = (int32_t)mem_rd32(mem, game_env + 0x5e0u);
+    uint32_t cavern = mem_rd32(mem, game_env + 0x777cu);
+    int64_t lo_y = cavern ? 0LL : (-320LL * 65536LL);
+    int64_t hi_y = ((int64_t)(water_y > 100 ? water_y : 700) + 64LL) << 16;
+    if (cam_y < lo_y) cam_y = lo_y;
+    if (cam_y > hi_y) cam_y = hi_y;
+
+    uint32_t cx32 = (uint32_t)(int32_t)cam_x;
+    uint32_t cy32 = (uint32_t)(int32_t)cam_y;
+    mem_wr32(mem, game_env + 0x8cbcu, cx32);
+    mem_wr32(mem, game_env + 0x8cc0u, cy32);
+    mem_wr32(mem, game_env + 0x8cccu, cx32);
+    mem_wr32(mem, game_env + 0x8cd0u, cy32);
+    mem_wr32(mem, game_env + 0x8cdcu, cx32);
+    mem_wr32(mem, game_env + 0x8ce0u, cy32);
+
+    uint32_t cm = wa_get_active_cam_mgr(p, game_env);
+    uint32_t tm = wa_get_active_turn_mgr(p, game_env);
+    if (cm) {
+        bool targeting = tm && (mem_rd32(mem, tm + 0x3d0u) != 0u);
+        mem_wr32(mem, cm + 0x98u, targeting ? 600u : 300u);
+    }
+    // Keep relative mouse deltas zeroed so WA's targeting/edge-scroll never fights the drag
+    mem_wr32(mem, input_mgr + 0x78u, 0u);
+    mem_wr32(mem, input_mgr + 0x7cu, 0u);
+}
+
+void wa_ui_refocus_camera(WAProcess* p) {
+    uint32_t input_mgr = 0, game_env = 0;
+    uint32_t session = wa_get_in_match_session(p, &input_mgr, &game_env);
+    if (!session || !input_mgr || !game_env) return;
+    uint8_t* mem = p->cpu.mem;
+    uint32_t cm = wa_get_active_cam_mgr(p, game_env);
+    if (cm) {
+        mem_wr32(mem, cm + 0x98u, 0u);
+        mem_wr32(mem, cm + 0x9cu, 0u);
+    }
+    mem_wr32(mem, input_mgr + 0x78u, 0u);
+    mem_wr32(mem, input_mgr + 0x7cu, 0u);
+}
+
 bool wa_ui_quit_match_to_menu(WAProcess* p) {
     uint32_t game_env = 0;
     uint32_t session = wa_get_in_match_session(p, NULL, &game_env);
@@ -768,6 +863,28 @@ void wa_ui_sync_in_match_cursor(WAProcess* p, int32_t gx, int32_t gy) {
             mem_wr32(mem, wp + 0x40u, 0u);
             mem_wr32(mem, wp + 0x44u, 0u);
             mem_wr32(mem, wp + 0x48u, 0u);
+            // Also sync hovered weapon slot [wp+0x1bc] immediately (matching sub_5690b0/sub_569190)
+            // so even a 1-frame fast tap selects the tapped weapon instead of using last frame's slot!
+            int32_t cols = (int32_t)mem_rd32(mem, wp + 0x1b0u);
+            int32_t rows = (int32_t)mem_rd32(mem, wp + 0x1b4u);
+            if (cols > 0 && cols <= 8 && rows > 0 && rows <= 16) {
+                bool in_team_bar = (mem_rd8(mem, wp + 0x1c4u) != 0u &&
+                                    ly >= (int32_t)mem_rd32(mem, wp + 0x50u) - 0x17);
+                if (!in_team_bar) {
+                    int32_t gx0 = (int32_t)mem_rd32(mem, wp + 0x68u);
+                    int32_t gy0 = (int32_t)mem_rd32(mem, wp + 0x6cu);
+                    int32_t col = (lx - gx0 + 2) / 29;
+                    int32_t row = (ly - gy0 - 3) / 29;
+                    if (col < 0) col = 0;
+                    if (col >= cols) col = cols - 1;
+                    if (row < 0) row = 0;
+                    if (row >= rows) row = rows - 1;
+                    uint32_t slot_off = (uint32_t)(col + (row + 6) * 5) * 4u;
+                    if (slot_off <= 0x178u) {
+                        mem_wr32(mem, wp + 0x1bcu, mem_rd32(mem, wp + slot_off));
+                    }
+                }
+            }
             // Zero relative mouse delta & anchor baseline so WM_MOUSEMOVE doesn't drift away
             mem_wr32(mem, input_mgr + 0x78u, 0u);
             mem_wr32(mem, input_mgr + 0x7cu, 0u);
@@ -805,7 +922,49 @@ void wa_ui_sync_in_match_cursor(WAProcess* p, int32_t gx, int32_t gy) {
             mem_wr32(mem, input_mgr + 0x80u, (uint32_t)gx);
             mem_wr32(mem, input_mgr + 0x84u, (uint32_t)gy);
         }
+        return;
     }
+
+    // Direct 1-tap world-space targeting for Homing Missile, Air Strike, Teleport, Girder, etc.
+    // Converts screen pixel (gx, gy) directly into WA's 16.16 world target [game_env+0x7380/0x7384]
+    // and zeroes mouse deltas so sub_55a0c0 never yanks the camera away on tap!
+    uint32_t tm = wa_get_active_turn_mgr(p, game_env);
+    if (tm && mem_rd32(mem, tm + 0x3d0u) != 0u) {
+        int32_t fw = (int32_t)mem_rd32(mem, game_env + 0x77acu);
+        int32_t fh = (int32_t)mem_rd32(mem, game_env + 0x77b4u);
+        if (fw < 320 || fw > 4096) fw = (int32_t)(p->fb_width ? p->fb_width : 640u);
+        if (fh < 240 || fh > 4096) fh = (int32_t)(p->fb_height ? p->fb_height : 480u);
+
+        int64_t cam_x = (int64_t)(int32_t)mem_rd32(mem, game_env + 0x8cbcu);
+        int64_t cam_y = (int64_t)(int32_t)mem_rd32(mem, game_env + 0x8cc0u);
+        int64_t wx = cam_x + ((int64_t)(gx - fw / 2) << 16);
+        int64_t wy = cam_y + ((int64_t)(gy - fh / 2) << 16);
+
+        // Clamp to WA's exact targeting bounds (sub_55a0c0 at 0x55a376..0x55a400)
+        int32_t min_x = (int32_t)mem_rd32(mem, game_env + 0x779cu);
+        int32_t max_x = (int32_t)mem_rd32(mem, game_env + 0x77a0u);
+        if (max_x > min_x) {
+            int64_t lo_x = (int64_t)min_x - (4LL << 16);
+            int64_t hi_x = (int64_t)max_x + (4LL << 16) - 1LL;
+            if (wx < lo_x) wx = lo_x;
+            if (wx > hi_x) wx = hi_x;
+        }
+        int32_t water_y = (int32_t)mem_rd32(mem, game_env + 0x5e0u);
+        uint32_t cavern = mem_rd32(mem, game_env + 0x777cu);
+        int64_t lo_y = cavern ? 0LL : (-256LL * 65536LL);
+        int64_t hi_y = ((int64_t)(water_y > 16 ? (water_y - 2) : 600)) << 16;
+        if (wy < lo_y) wy = lo_y;
+        if (wy > hi_y) wy = hi_y;
+
+        mem_wr32(mem, game_env + 0x7380u, (uint32_t)(int32_t)wx);
+        mem_wr32(mem, game_env + 0x7384u, (uint32_t)(int32_t)wy);
+    }
+
+    // Always zero relative mouse delta on direct battlefield taps so WA's PC edge-scroll never triggers
+    mem_wr32(mem, input_mgr + 0x78u, 0u);
+    mem_wr32(mem, input_mgr + 0x7cu, 0u);
+    mem_wr32(mem, input_mgr + 0x80u, (uint32_t)gx);
+    mem_wr32(mem, input_mgr + 0x84u, (uint32_t)gy);
 }
 
 void wa_inject_mouse_move(WAProcess* p, int32_t x, int32_t y) {

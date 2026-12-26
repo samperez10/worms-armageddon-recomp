@@ -35,6 +35,8 @@ typedef enum {
     EV_SET_RES    = 7,
     EV_QUIT       = 8,
     EV_QUIT_MATCH = 9,
+    EV_CAMERA_PAN = 10,
+    EV_CAMERA_REFOCUS = 11,
 } WAEventKind;
 
 typedef struct {
@@ -90,6 +92,7 @@ typedef struct {
     uint32_t esc_state;
     int32_t esc_x, esc_y, esc_w, esc_h;
     bool can_switch_worm;
+    bool targeting_mode;
     int32_t wp_slide_t;
     int32_t wp_src_x, wp_src_y, wp_src_w, wp_src_h;
     int32_t wp_dst_x, wp_dst_y, wp_dst_w, wp_dst_h;
@@ -203,6 +206,12 @@ static uint32_t drain_events(WAAndroidSession* s) {
             case EV_QUIT_MATCH:
                 wa_ui_quit_match_to_menu(&s->proc);
                 break;
+            case EV_CAMERA_PAN:
+                wa_ui_pan_camera(&s->proc, e->a, e->b);
+                break;
+            case EV_CAMERA_REFOCUS:
+                wa_ui_refocus_camera(&s->proc);
+                break;
         }
     }
     return n;
@@ -268,6 +277,7 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     uint32_t estate = 0;
     bool esc_open_now = in_match_now && wa_ui_get_esc_menu_rect(p, &ex, &ey, &ew, &eh, &estate);
     bool can_switch_now = in_match_now && wa_ui_can_switch_worm(p);
+    bool targeting_now = in_match_now && wa_ui_is_targeting_mode(p);
 
     // Zero-copy pointer swap with render thread + condvar wake
     pthread_mutex_lock(&s->fb_lock);
@@ -289,6 +299,7 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     s->esc_state = esc_open_now ? estate : 0u;
     s->esc_x = ex; s->esc_y = ey; s->esc_w = ew; s->esc_h = eh;
     s->can_switch_worm = can_switch_now;
+    s->targeting_mode = targeting_now;
     if (wp_open_now) {
         s->wp_slide_t = wpi.slide_t;
         s->wp_src_x = wpi.panel_x;
@@ -1062,8 +1073,41 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeGetUiState(
     if (s->wp_open) mask |= 16;
     if (s->esc_menu_open) mask |= 32;
     if (s->can_switch_worm) mask |= 64;
+    if (s->targeting_mode) mask |= 128;
     pthread_mutex_unlock(&s->fb_lock);
     return mask;
+}
+
+JNIEXPORT void JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativePanCamera(
+    JNIEnv* env, jobject thiz, jlong sid, jfloat dxSurfPx, jfloat dySurfPx) {
+    (void)env; (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s) return;
+    pthread_mutex_lock(&s->surf_lock);
+    int32_t vw = s->vp_w;
+    int32_t vh = s->vp_h;
+    pthread_mutex_unlock(&s->surf_lock);
+    pthread_mutex_lock(&s->fb_lock);
+    uint32_t fw = s->fb_w ? s->fb_w : 640u;
+    uint32_t fh = s->fb_h ? s->fb_h : 480u;
+    pthread_mutex_unlock(&s->fb_lock);
+    if (vw <= 0 || vh <= 0) return;
+    int32_t gdx = (int32_t)lroundf(dxSurfPx * ((float)fw / (float)vw));
+    int32_t gdy = (int32_t)lroundf(dySurfPx * ((float)fh / (float)vh));
+    if (gdx == 0 && gdy == 0) return;
+    WAInputEvent ev = { .kind = EV_CAMERA_PAN, .a = gdx, .b = gdy };
+    push_event(s, ev);
+}
+
+JNIEXPORT void JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeRefocusCamera(
+    JNIEnv* env, jobject thiz, jlong sid) {
+    (void)env; (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s) return;
+    WAInputEvent ev = { .kind = EV_CAMERA_REFOCUS };
+    push_event(s, ev);
 }
 
 JNIEXPORT void JNICALL

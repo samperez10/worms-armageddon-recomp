@@ -191,27 +191,68 @@ static void on_idle(WAProcess* p) {
                     exit(18);
                 }
                 save_shot("05_weapon_panel.ppm");
-                // Tap Grenade slot (Row 2 = F2, Col 1 -> panel-local ~(44, 74)) by exact screen coords!
-                int32_t gx = wpi.panel_x + 44;
-                int32_t gy = wpi.panel_y + 74;
+                // Tap Teleport slot (Row 8 = F8, Col 4 -> panel-local ~(131, 248)) to test Turn-1 cursor targeting!
+                int32_t gx = wpi.panel_x + 131;
+                int32_t gy = wpi.panel_y + 248;
                 wa_inject_mouse_move(p, gx, gy);
                 wa_inject_mouse_button(p, 0, true, gx, gy);
             } else if (dt == 88) {
                 WAWeaponPanelInfo wpi;
                 wa_ui_get_weapon_panel_info(p, &wpi);
-                int32_t gx = wpi.panel_x + 44;
-                int32_t gy = wpi.panel_y + 74;
+                int32_t gx = wpi.panel_x + 131;
+                int32_t gy = wpi.panel_y + 248;
                 wa_inject_mouse_button(p, 0, false, gx, gy);
-            } else if (dt == 105) {
+            } else if (dt == 104) {
                 WAWeaponPanelInfo wpi;
                 if (wa_ui_get_weapon_panel_info(p, &wpi) && wpi.open) {
-                    fprintf(stderr, "[WA Playtest] FAIL: Clicking Grenade in Weapon Panel did not select/close panel!\n");
+                    fprintf(stderr, "[WA Playtest] FAIL: Clicking Teleport in Weapon Panel did not select/close panel!\n");
                     exit(15);
                 }
-                printf("[WA Playtest] PASS: Weapon Panel tap selected weapon & closed cleanly!\n");
+                if (!wa_ui_is_targeting_mode(p)) {
+                    fprintf(stderr, "[WA Playtest] FAIL: Teleport did not enter targeting mode (turn_mgr+0x3d0)!\n");
+                    exit(22);
+                }
+                // Test 1:1 touch camera pan (-100px finger drag -> +100px world camera X)
+                uint32_t app = mem_rd32(p->cpu.mem, 0x007a0884u);
+                uint32_t sess = mem_rd32(p->cpu.mem, app + 0xa0u);
+                uint32_t env = mem_rd32(p->cpu.mem, sess + 0x488u);
+                int32_t cam_x0 = (int32_t)mem_rd32(p->cpu.mem, env + 0x8cbcu);
+                wa_ui_pan_camera(p, -100, 0);
+                int32_t cam_x1 = (int32_t)mem_rd32(p->cpu.mem, env + 0x8cbcu);
+                int32_t dcam = (cam_x1 - cam_x0) >> 16;
+                printf("[WA Playtest] PASS: Cursor targeting active; 1:1 pan shifted camera X by %d px\n", dcam);
                 fflush(stdout);
+                if (dcam < 80 || dcam > 120) {
+                    fprintf(stderr, "[WA Playtest] FAIL: 1:1 camera pan delta unexpected (%d px, expected ~100)!\n", dcam);
+                    exit(23);
+                }
+            } else if (dt == 106) {
+                // Direct 1-tap target placement at screen (520, 260) — must match cam + offset with ZERO camera jump!
+                uint32_t app = mem_rd32(p->cpu.mem, 0x007a0884u);
+                uint32_t sess = mem_rd32(p->cpu.mem, app + 0xa0u);
+                uint32_t env = mem_rd32(p->cpu.mem, sess + 0x488u);
+                int32_t cam_x_before = (int32_t)mem_rd32(p->cpu.mem, env + 0x8cbcu);
+                int32_t cam_y_before = (int32_t)mem_rd32(p->cpu.mem, env + 0x8cc0u);
+                wa_inject_mouse_move(p, 520, 260);
+                int32_t tx = (int32_t)mem_rd32(p->cpu.mem, env + 0x7380u);
+                int32_t ty = (int32_t)mem_rd32(p->cpu.mem, env + 0x7384u);
+                int32_t exp_x = cam_x_before + (520 - 400) * 65536;
+                int32_t exp_y = cam_y_before + (260 - 300) * 65536;
+                printf("[WA Playtest] 1-tap target=(%d,%d) expected=(%d,%d)\n",
+                       tx >> 16, ty >> 16, exp_x >> 16, exp_y >> 16);
+                fflush(stdout);
+                if (abs((tx - exp_x) >> 16) > 2 || abs((ty - exp_y) >> 16) > 2) {
+                    fprintf(stderr, "[WA Playtest] FAIL: 1-tap target did not land at exact tapped world pixel!\n");
+                    exit(24);
+                }
+            } else if (dt == 108) {
+                save_shot("05b_targeting.ppm");
+                // Tap LMB at (520, 260) to confirm Teleport!
+                wa_inject_mouse_button(p, 0, true, 520, 260);
             } else if (dt == 110) {
-                // Hold Space to charge & fire selected weapon!
+                wa_inject_mouse_button(p, 0, false, 520, 260);
+                wa_ui_refocus_camera(p);
+                // Hold Space in case Teleport landed in solid terrain (falls back cleanly to firing!)
                 wa_inject_key(p, 0x20u, true);
             } else if (dt == 130) {
                 wa_inject_key(p, 0x20u, false);

@@ -338,5 +338,20 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
         }
         return true;
     }
+    // Track active cam_mgr (0x554520) and turn_mgr (0x55a0c0) for 1:1 camera pan & targeting
+    if (va == 0x00554520u) {
+        uint32_t cm = wa_arg(ctx, 0);
+        if (wa_hook_ptr_ok(cm, 0xc0u)) {
+            p->active_cam_mgr = cm;
+        }
+        return false;
+    }
+    if (va == 0x0055a0c0u) {
+        uint32_t tm = wa_arg(ctx, 0);
+        if (wa_hook_ptr_ok(tm, 0x420u) && mem_rd32(ctx->mem, tm + 0x3cu) != 0u) {
+            p->active_turn_mgr = tm;
+        }
+        return false;
+    }
     return false;
 }

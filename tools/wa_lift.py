@@ -32,6 +32,7 @@ WA_STATIC_LONGJMP_VA = 0x005D6926
 # - 0x541FE0: Weapon Panel sprite queue (Hide cursor toggle)
 # - 0x535046: Esc Pause Menu & Confirm Popup draw (Hide cursor toggle)
 # - 0x5408F0 / 0x535B10: Esc Pause Menu "Minimize Game" -> "Resume Game" on Android
+# - 0x554520 / 0x55A0C0: Track active cam_mgr & turn_mgr for 1:1 touch camera pan & target placement
 WA_HOOK_VAS = {
     0x00564760,
     0x00564730,
@@ -39,6 +40,8 @@ WA_HOOK_VAS = {
     0x00535046,
     0x005408F0,
     0x00535B10,
+    0x00554520,
+    0x0055A0C0,
 }
 
 
