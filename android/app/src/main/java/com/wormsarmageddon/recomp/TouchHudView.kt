@@ -57,6 +57,29 @@ class TouchHudView(
             }
         }
 
+    var onMainMenu: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    var versionCredit: String = "v3.8.1 · xnote12"
+
+    private val logoRect = RectF()
+    private val stampRect = RectF()
+    private val creditRect = RectF()
+
+    fun updateLogoRect(left: Float, top: Float, right: Float, bottom: Float) {
+        if (abs(logoRect.left - left) > 0.5f || abs(logoRect.top - top) > 0.5f ||
+            abs(logoRect.right - right) > 0.5f || abs(logoRect.bottom - bottom) > 0.5f
+        ) {
+            logoRect.set(left, top, right, bottom)
+            invalidate()
+        }
+    }
+
     var hudEnabled: Boolean = true
         set(value) {
             if (field != value) {
@@ -206,6 +229,13 @@ class TouchHudView(
         // Always draw compact top-right settings pill (subtle in menus)
         drawPill(canvas, pillSettings, active = false, menuMode = !showFull)
 
+        if (!inMatch && onMainMenu) {
+            drawMainMenuVersionCredit(canvas)
+            if (!logoRect.isEmpty) {
+                drawAndroidLogoStamp(canvas)
+            }
+        }
+
         if (!showFull) return
 
         pillCam.label = if (camPanMode) "PAN" else "TAP"
@@ -245,6 +275,145 @@ class TouchHudView(
         labelPaint.color = if (pressed) Color.BLACK else Color.argb((240 * alphaMul).toInt(), 255, 255, 255)
         val ty = pill.rect.centerY() - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
         canvas.drawText(pill.label, pill.rect.centerX(), ty, labelPaint)
+        canvas.restore()
+    }
+
+    private fun drawMainMenuVersionCredit(canvas: Canvas) {
+        if (pillSettings.rect.isEmpty) return
+        val verText = "v3.8.1"
+        val dotText = " · "
+        val authorText = "xnote12"
+
+        labelPaint.textSize = dp(11.5f)
+        labelPaint.fontFeatureSettings = "tnum"
+        val verW = labelPaint.measureText(verText)
+        val dotW = labelPaint.measureText(dotText)
+        val authW = labelPaint.measureText(authorText)
+        val padH = dp(12f)
+        val totalW = verW + dotW + authW + padH * 2f
+        val gap = dp(8f)
+
+        creditRect.set(
+            pillSettings.rect.left - gap - totalW,
+            pillSettings.rect.top,
+            pillSettings.rect.left - gap,
+            pillSettings.rect.bottom
+        )
+        val radius = creditRect.height() * 0.5f
+
+        fillPaint.color = Color.argb(145, 13, 17, 25)
+        canvas.drawRoundRect(creditRect, radius, radius, fillPaint)
+        strokePaint.strokeWidth = dp(1.1f)
+        strokePaint.color = Color.argb(115, 255, 255, 255)
+        canvas.drawRoundRect(creditRect, radius, radius, strokePaint)
+        strokePaint.strokeWidth = dp(1.5f)
+
+        val ty = creditRect.centerY() - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
+        var x = creditRect.left + padH
+        labelPaint.textAlign = Paint.Align.LEFT
+
+        labelPaint.color = Color.argb(235, 240, 244, 248)
+        canvas.drawText(verText, x, ty, labelPaint)
+        x += verW
+
+        labelPaint.color = Color.argb(180, 61, 220, 132)
+        canvas.drawText(dotText, x, ty, labelPaint)
+        x += dotW
+
+        labelPaint.color = Color.argb(225, 255, 235, 59)
+        canvas.drawText(authorText, x, ty, labelPaint)
+
+        labelPaint.textAlign = Paint.Align.CENTER
+        labelPaint.fontFeatureSettings = null
+    }
+
+    private fun drawAndroidLogoStamp(canvas: Canvas) {
+        val lh = logoRect.height().coerceAtLeast(dp(44f))
+        val badgeH = (lh * 0.255f).coerceIn(dp(18f), dp(30f))
+        val padX = badgeH * 0.36f
+        val bugSize = badgeH * 0.58f
+        val iconGap = badgeH * 0.22f
+
+        labelPaint.textSize = badgeH * 0.56f
+        labelPaint.letterSpacing = 0.08f
+        val textW = labelPaint.measureText("ANDROID")
+        val badgeW = padX + bugSize + iconGap + textW + padX
+
+        // Tucked neatly into the open upper-right shoulder right beside the red WORMS bar
+        // and directly above the right end of ARMAGEDDON, matching the -5 degree stencil tilt!
+        val cx = logoRect.right - badgeW * 0.46f
+        val cy = logoRect.top + lh * 0.29f
+
+        canvas.save()
+        canvas.rotate(-5.0f, cx, cy)
+
+        stampRect.set(cx - badgeW * 0.5f, cy - badgeH * 0.5f, cx + badgeW * 0.5f, cy + badgeH * 0.5f)
+        val r = badgeH * 0.20f
+
+        // Crisp drop shadow
+        fillPaint.color = Color.argb(185, 0, 0, 0)
+        canvas.drawRoundRect(
+            stampRect.left + dp(1.5f), stampRect.top + dp(2f),
+            stampRect.right + dp(1.5f), stampRect.bottom + dp(2f),
+            r, r, fillPaint
+        )
+
+        // Outer jet-black military stencil border + vibrant Android green plate
+        fillPaint.color = Color.rgb(10, 14, 18)
+        canvas.drawRoundRect(
+            stampRect.left - dp(1.8f), stampRect.top - dp(1.8f),
+            stampRect.right + dp(1.8f), stampRect.bottom + dp(1.8f),
+            r + dp(1.2f), r + dp(1.2f), fillPaint
+        )
+        fillPaint.color = Color.rgb(61, 220, 132) // #3DDC84 Android green
+        canvas.drawRoundRect(stampRect, r, r, fillPaint)
+
+        // Subtle dark inner stencil frame
+        val inset = dp(1.8f)
+        strokePaint.strokeWidth = dp(1.0f)
+        strokePaint.color = Color.argb(190, 10, 18, 14)
+        canvas.drawRoundRect(
+            stampRect.left + inset, stampRect.top + inset,
+            stampRect.right - inset, stampRect.bottom - inset,
+            (r - inset * 0.5f).coerceAtLeast(dp(1f)),
+            (r - inset * 0.5f).coerceAtLeast(dp(1f)),
+            strokePaint
+        )
+        strokePaint.strokeWidth = dp(1.5f)
+
+        // Custom vector Android Bugdroid head (crisp at any DPI)
+        val bx = stampRect.left + padX + bugSize * 0.5f
+        val by = stampRect.centerY() + bugSize * 0.24f
+        val br = bugSize * 0.44f
+
+        // Antennae
+        strokePaint.color = Color.rgb(11, 16, 14)
+        strokePaint.strokeWidth = (bugSize * 0.11f).coerceAtLeast(dp(1.0f))
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        canvas.drawLine(bx - br * 0.46f, by - br * 0.78f, bx - br * 0.78f, by - br * 1.26f, strokePaint)
+        canvas.drawLine(bx + br * 0.46f, by - br * 0.78f, bx + br * 0.78f, by - br * 1.26f, strokePaint)
+        strokePaint.strokeCap = Paint.Cap.BUTT
+        strokePaint.strokeWidth = dp(1.5f)
+
+        // Dome
+        fillPaint.color = Color.rgb(11, 16, 14)
+        canvas.drawArc(bx - br, by - br, bx + br, by + br, 180f, 180f, true, fillPaint)
+
+        // Eyes (cut out in Android green)
+        fillPaint.color = Color.rgb(61, 220, 132)
+        val eyeR = (br * 0.16f).coerceAtLeast(dp(0.9f))
+        canvas.drawCircle(bx - br * 0.40f, by - br * 0.36f, eyeR, fillPaint)
+        canvas.drawCircle(bx + br * 0.40f, by - br * 0.36f, eyeR, fillPaint)
+
+        // Bold stencil "ANDROID" lettering
+        labelPaint.color = Color.rgb(11, 16, 14)
+        labelPaint.textAlign = Paint.Align.LEFT
+        val tx = stampRect.left + padX + bugSize + iconGap
+        val ty = stampRect.centerY() - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
+        canvas.drawText("ANDROID", tx, ty, labelPaint)
+
+        labelPaint.textAlign = Paint.Align.CENTER
+        labelPaint.letterSpacing = 0f
         canvas.restore()
     }
 

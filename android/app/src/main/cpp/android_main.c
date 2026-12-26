@@ -74,6 +74,8 @@ typedef struct {
     uint64_t gl_uploaded_seq;
     bool in_match;
     bool ime_visible;
+    bool on_main_menu;
+    int32_t logo_x, logo_y, logo_w, logo_h;
 
     // EGL / GLES2 surface (owned solely by render thread)
     pthread_mutex_t surf_lock;
@@ -184,11 +186,27 @@ static bool detect_in_match(WAProcess* p, uint32_t w, uint32_t h) {
     return p->in_game_opengl && p->present_count > 10;
 }
 
+static bool detect_main_menu_logo(WAProcess* p, bool in_match,
+                                  int32_t* lx, int32_t* ly, int32_t* lw, int32_t* lh) {
+    if (in_match) return false;
+    for (int i = 0; i < WA_MAX_WINDOWS; i++) {
+        WAWindow* w = &p->windows[i];
+        if (w->used && w->visible && w->ctrl_id == 1753u && w->w >= 240 && w->h >= 70) {
+            *lx = w->x; *ly = w->y; *lw = w->w; *lh = w->h;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint32_t h) {
     WAAndroidSession* s = (WAAndroidSession*)p->host_userdata;
     if (!s || !rgba || w == 0 || h == 0) return;
 
     bool in_match_now = detect_in_match(p, w, h);
+    int32_t lx = 0, ly = 0, lw = 0, lh = 0;
+    bool on_mm = detect_main_menu_logo(p, in_match_now, &lx, &ly, &lw, &lh);
+
     pthread_mutex_lock(&s->fb_lock);
     if (s->fb_w != w || s->fb_h != h || !s->fb_copy) {
         free(s->fb_copy);
@@ -202,6 +220,10 @@ static void on_game_present(WAProcess* p, const uint32_t* rgba, uint32_t w, uint
     }
     s->in_match = in_match_now;
     s->ime_visible = p->ime_visible;
+    s->on_main_menu = on_mm;
+    if (on_mm) {
+        s->logo_x = lx; s->logo_y = ly; s->logo_w = lw; s->logo_h = lh;
+    }
     pthread_mutex_unlock(&s->fb_lock);
 }
 
@@ -712,8 +734,42 @@ Java_com_wormsarmageddon_recomp_MainActivity_nativeGetUiState(
     if (s->in_match) mask |= 1;
     if (s->ime_visible) mask |= 2;
     if (s->quit_requested) mask |= 4;
+    if (s->on_main_menu) mask |= 8;
     pthread_mutex_unlock(&s->fb_lock);
     return mask;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_wormsarmageddon_recomp_MainActivity_nativeGetLogoRect(
+    JNIEnv* env, jobject thiz, jlong sid, jfloatArray outRect) {
+    (void)thiz;
+    WAAndroidSession* s = (WAAndroidSession*)(intptr_t)sid;
+    if (!s || !outRect) return JNI_FALSE;
+
+    pthread_mutex_lock(&s->surf_lock);
+    int32_t vx = s->vp_x, vy = s->vp_y, vw = s->vp_w, vh = s->vp_h;
+    int32_t sh = s->surf_h;
+    pthread_mutex_unlock(&s->surf_lock);
+
+    pthread_mutex_lock(&s->fb_lock);
+    bool on_mm = s->on_main_menu;
+    uint32_t fw = s->fb_w ? s->fb_w : 640u;
+    uint32_t fh = s->fb_h ? s->fb_h : 480u;
+    int32_t lx = s->logo_x, ly = s->logo_y, lw = s->logo_w, lh = s->logo_h;
+    pthread_mutex_unlock(&s->fb_lock);
+
+    if (!on_mm || vw <= 0 || vh <= 0 || lw <= 0 || lh <= 0) return JNI_FALSE;
+    float top_y = (float)(sh - (vy + vh));
+    float sx = (float)vw / (float)fw;
+    float sy = (float)vh / (float)fh;
+    jfloat rect[4] = {
+        (float)vx + (float)lx * sx,
+        top_y + (float)ly * sy,
+        (float)vx + (float)(lx + lw) * sx,
+        top_y + (float)(ly + lh) * sy
+    };
+    (*env)->SetFloatArrayRegion(env, outRect, 0, 4, rect);
+    return JNI_TRUE;
 }
 
 JNIEXPORT jstring JNICALL

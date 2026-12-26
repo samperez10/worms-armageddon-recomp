@@ -60,6 +60,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val STATE_IN_MATCH = 1
         private const val STATE_IME_VISIBLE = 2
         private const val STATE_QUIT = 4
+        private const val STATE_ON_MAIN_MENU = 8
     }
 
     private external fun nativeStartGame(
@@ -87,6 +88,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeSendKey(sid: Long, vk: Int, down: Boolean)
     private external fun nativeSendChar(sid: Long, ch: Int)
     private external fun nativeGetUiState(sid: Long): Int
+    private external fun nativeGetLogoRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeGetLastError(sid: Long): String?
     private external fun nativeRequestQuit(sid: Long)
 
@@ -99,7 +101,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var sessionId = 0L
     private var gameStarted = false
     private var inMatch = false
+    private var onMainMenu = false
     private var imeActive = false
+    private val logoRectBuf = FloatArray(4)
     private var camPanMode = false
     private var backCallback: OnBackInvokedCallback? = null
     private var settingsDialog: AlertDialog? = null
@@ -151,6 +155,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         camPanMode = false
                         touchHud.camPanMode = false
                     }
+                }
+                val nowOnMainMenu = !nowInMatch && ((mask and STATE_ON_MAIN_MENU) != 0)
+                if (nowOnMainMenu != onMainMenu) {
+                    onMainMenu = nowOnMainMenu
+                    touchHud.onMainMenu = nowOnMainMenu
+                }
+                if (nowOnMainMenu && nativeGetLogoRect(sessionId, logoRectBuf)) {
+                    touchHud.updateLogoRect(logoRectBuf[0], logoRectBuf[1], logoRectBuf[2], logoRectBuf[3])
                 }
                 val wantIme = (mask and STATE_IME_VISIBLE) != 0
                 if (wantIme != imeActive) {

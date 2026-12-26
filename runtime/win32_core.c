@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "wa_runtime.h"
 #include "wa_images.h"
 #include <ctype.h>
