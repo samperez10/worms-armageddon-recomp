@@ -1,0 +1,29 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Worms Armageddon",
+  "system": "PC (Windows)",
+  "type": "recomp",
+  "original": {
+    "revision": "3.8.1 (GOG)"
+  },
+  "project": "Worms Armageddon for Android",
+  "status": "released",
+  "targets": [
+    "Android"
+  ],
+  "approach": "Static x86 PE32-to-C11 recompilation with custom Win32/GDI/OpenGL ES 2.0/miniaudio/Winsock Android ARM64 runtime",
+  "maintainers": [
+    {
+      "name": "samperez10",
+      "link": "https://github.com/samperez10"
+    }
+  ],
+  "tags": [
+    "android",
+    "arm64",
+    "win32",
+    "gles2",
+    "lan"
+  ],
+  "notes": "Native Android ARM64 port of Worms Armageddon v3.8.1 with original pixel-art visuals, 16:9 widescreen match support, lossless audio, full single-player/hotseat/Wi-Fi LAN multiplayer, touch controls with magnified weapon panel, Bluetooth/USB gamepad support, and automatic on-device saves."
+}
